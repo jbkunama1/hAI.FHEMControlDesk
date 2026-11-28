@@ -59,6 +59,14 @@ services:
       FHEM_HEALTH_PORT: "${FHEM_HEALTH_PORT:-8083}"
       LOG_LEVEL: "${LOG_LEVEL:-info}"
 
+      # Optional: Telegram-Bot (Long-Polling, KI & Admin-Steuerung)
+      TELEGRAM_ENABLED: "${TELEGRAM_ENABLED:-false}"
+      TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
+      TELEGRAM_ALLOWED_CHAT_IDS: "${TELEGRAM_ALLOWED_CHAT_IDS:-}"
+      TELEGRAM_NOTIFY_BACKUPS: "${TELEGRAM_NOTIFY_BACKUPS:-true}"
+      TELEGRAM_NOTIFY_SERVER_EVENTS: "${TELEGRAM_NOTIFY_SERVER_EVENTS:-true}"
+      TELEGRAM_NOTIFY_CONNECTION: "${TELEGRAM_NOTIFY_CONNECTION:-true}"
+
     networks:
       - highfishNetwork
 

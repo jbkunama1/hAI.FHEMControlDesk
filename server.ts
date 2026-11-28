@@ -7,6 +7,12 @@ import net from 'node:net';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import express from 'express';
+import {
+  TelegramBotService,
+  type ServerAiChatResult,
+  type ServerFhemExecutionResult,
+  type TelegramConfigUpdateInput,
+} from './server/telegramBot.ts';
 import {UserProfileStore} from './server/userStore.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -1179,6 +1185,508 @@ async function createApp() {
     }
   });
 
+  const requireAdminSession = async (
+    req: express.Request,
+    res: express.Response,
+    forbiddenMessage: string
+  ) => {
+    const auth = await userStore.getSessionFromToken(extractSessionToken(req));
+    if (!auth) {
+      res.status(401).json({ok: false, errorCode: 'UNAUTHORIZED', message: 'Bitte zuerst anmelden.'});
+      return null;
+    }
+    if (auth.user.role !== 'admin') {
+      res.status(403).json({ok: false, errorCode: 'FORBIDDEN', message: forbiddenMessage});
+      return null;
+    }
+    return auth;
+  };
+
+  const executeManagedFhemCommand = async (
+    cmd: string,
+    timeoutOverrideMs?: number
+  ): Promise<ServerFhemExecutionResult> => {
+    if (!managedFhem) {
+      return {
+        ok: false,
+        latencyMs: 0,
+        data: '',
+        errorCode: 'NO_FHEM_UPSTREAM',
+        message: 'Kein FHEM_UPSTREAM_URL auf dem Server konfiguriert.',
+      };
+    }
+
+    const cleanCmd = cmd.trim();
+    if (!cleanCmd || cleanCmd.length > 4000) {
+      return {
+        ok: false,
+        latencyMs: 0,
+        data: '',
+        errorCode: 'INVALID_CMD',
+        message: 'FHEM-Befehl fehlt oder ist zu lang.',
+      };
+    }
+
+    const timeoutMs = Math.min(30000, Math.max(1500, timeoutOverrideMs || 10000));
+    const {
+      protocol,
+      host,
+      port,
+      basePath,
+      httpMethod,
+      csrfMode,
+      manualCsrfToken,
+      acceptSelfSigned,
+      queryTokenPair,
+      headers,
+    } = managedFhem;
+
+    const buildParamsString = (token: string) => {
+      const queryParts = [`cmd=${encodeURIComponent(cleanCmd)}`, 'XHR=1'];
+      if (token) queryParts.push(`fwcsrf=${encodeURIComponent(token)}`);
+      if (queryTokenPair) {
+        queryParts.push(`${encodeURIComponent(queryTokenPair[0])}=${encodeURIComponent(queryTokenPair[1])}`);
+      }
+      return queryParts.join('&');
+    };
+
+    const sendWithToken = (token: string) => {
+      const paramsStr = buildParamsString(token);
+      return executeFhemHttpRequest({
+        protocol,
+        host,
+        port,
+        method: httpMethod,
+        pathWithQuery: httpMethod === 'POST' ? basePath : `${basePath}?${paramsStr}`,
+        bodyPayload: httpMethod === 'POST' ? paramsStr : undefined,
+        headers: {...headers},
+        acceptSelfSigned,
+        timeoutMs,
+      });
+    };
+
+    try {
+      let result = await sendWithToken(manualCsrfToken);
+      const rawAutoToken = (result.csrfTokenHeader || '').trim();
+      const isValidAutoToken = isValidFhemCsrfToken(rawAutoToken);
+
+      if (csrfMode === 'auto' && (result.statusCode === 400 || result.statusCode === 403)) {
+        let retryToken = isValidAutoToken ? rawAutoToken : '';
+        if (!retryToken) {
+          const probe = await executeFhemHttpRequest({
+            protocol,
+            host,
+            port,
+            method: 'GET',
+            pathWithQuery: `${basePath}?XHR=1`,
+            headers: {...headers},
+            acceptSelfSigned,
+            timeoutMs: Math.min(timeoutMs, 5000),
+          });
+          const probeTok = (probe.csrfTokenHeader || '').trim();
+          if (isValidFhemCsrfToken(probeTok)) {
+            retryToken = probeTok;
+          }
+        }
+        if (retryToken) {
+          const retryResult = await sendWithToken(retryToken);
+          result = {
+            ...retryResult,
+            latencyMs: result.latencyMs + retryResult.latencyMs,
+          };
+        }
+      }
+
+      if (result.statusCode === 401) {
+        return {
+          ok: false,
+          statusCode: 401,
+          latencyMs: result.latencyMs,
+          data: '',
+          errorCode: 'AUTH_FAILED',
+          message: 'FHEM-Authentifizierung fehlgeschlagen (HTTP 401).',
+        };
+      }
+      if (result.statusCode >= 400 || result.statusCode < 200) {
+        return {
+          ok: false,
+          statusCode: result.statusCode,
+          latencyMs: result.latencyMs,
+          data: result.body,
+          errorCode: 'HTTP_ERROR',
+          message: `FHEM-Server antwortete mit HTTP ${result.statusCode}.`,
+        };
+      }
+
+      return {
+        ok: true,
+        statusCode: result.statusCode,
+        latencyMs: result.latencyMs,
+        data: result.body,
+      };
+    } catch (err: unknown) {
+      const error = err as NodeJS.ErrnoException;
+      if (error.code === 'ETIMEDOUT' || error.message === 'REQUEST_TIMEOUT') {
+        return {
+          ok: false,
+          latencyMs: timeoutMs,
+          data: '',
+          errorCode: 'TIMEOUT',
+          message: `Zeitüberschreitung nach ${timeoutMs} ms.`,
+        };
+      }
+      return {
+        ok: false,
+        latencyMs: 0,
+        data: '',
+        errorCode: 'UNREACHABLE',
+        message: `FHEM-Server (${host}:${port}) nicht erreichbar.`,
+      };
+    }
+  };
+
+  const executeAiChatInternal = async (params: {
+    baseUrl?: string;
+    apiKey?: string;
+    model?: string;
+    messages?: Array<{role: string; content: string}>;
+    temperature?: number;
+    timeoutMs?: number;
+  }): Promise<
+    | (ServerAiChatResult & {ok: true; content: string; model: string; usage?: unknown; latencyMs: number})
+    | (ServerAiChatResult & {ok: false; httpStatus?: number; statusCode?: number; errorCode: string; message: string})
+  > => {
+    const rawBaseUrl =
+      (typeof params.baseUrl === 'string' && params.baseUrl.trim()) ||
+      (process.env.AI_BASE_URL || '').trim();
+    const apiKey =
+      (typeof params.apiKey === 'string' && params.apiKey.trim()) ||
+      (process.env.AI_API_KEY || '').trim();
+    const model =
+      (typeof params.model === 'string' && params.model.trim()) ||
+      (process.env.AI_MODEL || '').trim();
+
+    if (!rawBaseUrl) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        errorCode: 'MISSING_BASE_URL',
+        message: 'Bitte eine OpenAI-kompatible Basis-URL angeben (z. B. https://api.openai.com/v1).',
+      };
+    }
+
+    if (!model) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        errorCode: 'MISSING_MODEL',
+        message: 'Bitte einen Modellnamen angeben (z. B. gpt-4o-mini, llama-3.3-70b-versatile).',
+      };
+    }
+
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(rawBaseUrl);
+    } catch {
+      return {
+        ok: false,
+        httpStatus: 400,
+        errorCode: 'INVALID_URL',
+        message: 'Ungültige API-Basis-URL. Bitte vollständige URL inklusive https:// angeben.',
+      };
+    }
+
+    if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+      return {
+        ok: false,
+        httpStatus: 400,
+        errorCode: 'INVALID_PROTOCOL',
+        message: 'Es werden nur HTTP- und HTTPS-Endpunkte unterstützt.',
+      };
+    }
+
+    const hostCheck = await validateTargetHost(parsedUrl.hostname, 'AI_ALLOWED_HOSTS');
+    if (!hostCheck.ok) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        errorCode: hostCheck.code,
+        message:
+          hostCheck.code === 'PRIVATE_LAN_PROXY_BLOCKED' || hostCheck.code === 'BLOCKED_HOST'
+            ? 'Lokale Adressen (z. B. Ollama/LM Studio im LAN) sind über den Server-Proxy gesperrt. Gib den Host über AI_ALLOWED_HOSTS frei.'
+            : hostCheck.message,
+      };
+    }
+
+    if (!Array.isArray(params.messages) || params.messages.length === 0) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        errorCode: 'INVALID_MESSAGES',
+        message: 'Keine Chat-Nachrichten übermittelt.',
+      };
+    }
+
+    const sanitizedMessages = params.messages
+      .filter(
+        (m) =>
+          m &&
+          typeof m.content === 'string' &&
+          (m.role === 'system' || m.role === 'user' || m.role === 'assistant')
+      )
+      .slice(-24)
+      .map((m) => ({
+        role: m.role,
+        content: m.content.slice(0, 32000),
+      }));
+
+    if (sanitizedMessages.length === 0) {
+      return {
+        ok: false,
+        httpStatus: 400,
+        errorCode: 'INVALID_MESSAGES',
+        message: 'Ungültiges Nachrichtenformat.',
+      };
+    }
+
+    const normalizedBase = parsedUrl.toString().replace(/\/+$/, '');
+    const endpoint = normalizedBase.endsWith('/chat/completions')
+      ? normalizedBase
+      : `${normalizedBase}/chat/completions`;
+
+    const timeoutMs = Math.min(60000, Math.max(5000, Number(params.timeoutMs) || 45000));
+    const temperature =
+      typeof params.temperature === 'number' && Number.isFinite(params.temperature)
+        ? Math.max(0, Math.min(1.5, params.temperature))
+        : 0.2;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const startedAt = Date.now();
+
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      };
+      if (apiKey) {
+        headers.Authorization = `Bearer ${apiKey}`;
+      }
+
+      const upstream = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model,
+          messages: sanitizedMessages,
+          temperature,
+        }),
+        signal: controller.signal,
+      });
+
+      const latencyMs = Date.now() - startedAt;
+      const rawText = await upstream.text();
+
+      let parsed: {
+        choices?: Array<{message?: {content?: string | Array<{type?: string; text?: string}>}}>;
+        model?: string;
+        usage?: {prompt_tokens?: number; completion_tokens?: number; total_tokens?: number};
+        error?: {message?: string; type?: string; code?: string};
+      } | null = null;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        parsed = null;
+      }
+
+      if (!upstream.ok) {
+        const providerMsg = parsed?.error?.message;
+        let friendly = `KI-Endpunkt antwortete mit HTTP ${upstream.status}.`;
+        if (upstream.status === 401) {
+          friendly = 'API-Key ungültig oder nicht autorisiert (HTTP 401). Bitte Key prüfen.';
+        } else if (upstream.status === 403) {
+          friendly = 'Zugriff vom KI-Anbieter verweigert (HTTP 403).';
+        } else if (upstream.status === 404) {
+          friendly = `Endpunkt oder Modell „${model}“ nicht gefunden (HTTP 404). Basis-URL (meist mit /v1) prüfen.`;
+        } else if (upstream.status === 429) {
+          friendly = 'Rate-Limit oder Kontingent beim KI-Anbieter überschritten (HTTP 429).';
+        }
+        return {
+          ok: false,
+          statusCode: upstream.status,
+          latencyMs,
+          errorCode: `HTTP_${upstream.status}`,
+          message: providerMsg ? `${friendly} (${providerMsg.slice(0, 180)})` : friendly,
+        };
+      }
+
+      const rawContent = parsed?.choices?.[0]?.message?.content;
+      const content =
+        typeof rawContent === 'string'
+          ? rawContent
+          : Array.isArray(rawContent)
+            ? rawContent.map((part) => part.text || '').join('\n')
+            : '';
+
+      if (!content.trim()) {
+        return {
+          ok: false,
+          statusCode: upstream.status,
+          latencyMs,
+          errorCode: 'EMPTY_RESPONSE',
+          message: 'Der KI-Endpunkt hat eine leere Antwort zurückgegeben.',
+        };
+      }
+
+      return {
+        ok: true,
+        content,
+        model: parsed?.model || model,
+        usage: parsed?.usage || null,
+        latencyMs,
+      };
+    } catch (err: unknown) {
+      const error = err as {name?: string};
+      if (error?.name === 'AbortError') {
+        return {
+          ok: false,
+          errorCode: 'TIMEOUT',
+          message: `Zeitüberschreitung nach ${Math.round(timeoutMs / 1000)} s. KI-Endpunkt antwortet nicht.`,
+        };
+      }
+      return {
+        ok: false,
+        errorCode: 'NETWORK_ERROR',
+        message: 'Verbindung zum OpenAI-kompatiblen Endpunkt fehlgeschlagen. URL und Netzwerk prüfen.',
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  // Integrated Telegram Admin & AI Bot Service (Long-Polling, encrypted persistence in DATA_DIR)
+  const telegramBot = new TelegramBotService({
+    dataDir,
+    hasFhemUpstream: () => Boolean(managedFhem),
+    getFhemDisplayTarget: () => managedFhem?.displayTarget || null,
+    executeFhem: (cmd, timeoutMs) => executeManagedFhemCommand(cmd, timeoutMs),
+    executeAiChat: (params) => executeAiChatInternal(params),
+    listUsers: () => userStore.listUsers(),
+  });
+  void telegramBot.bootstrap().catch((err) => {
+    console.warn('FHEM Control Desk: Telegram-Bot konnte beim Start nicht initialisiert werden:', err?.message || err);
+  });
+
+  app.get('/api/admin/telegram', async (req, res) => {
+    const auth = await requireAdminSession(
+      req,
+      res,
+      'Nur Administratoren dürfen die Telegram-Bot-Integration verwalten.'
+    );
+    if (!auth) return;
+    try {
+      const status = await telegramBot.getStatus();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ok: true, status});
+    } catch {
+      res.status(500).json({
+        ok: false,
+        errorCode: 'TELEGRAM_STATUS_ERROR',
+        message: 'Telegram-Status konnte nicht geladen werden.',
+      });
+    }
+  });
+
+  app.put('/api/admin/telegram', async (req, res) => {
+    if (!requireAppHeader(req, res)) return;
+    const auth = await requireAdminSession(
+      req,
+      res,
+      'Nur Administratoren dürfen die Telegram-Bot-Konfiguration ändern.'
+    );
+    if (!auth) return;
+    const body = (req.body || {}) as TelegramConfigUpdateInput;
+    try {
+      const result = await telegramBot.updateConfig({
+        enabled: typeof body.enabled === 'boolean' ? body.enabled : undefined,
+        botToken: typeof body.botToken === 'string' ? body.botToken : undefined,
+        clearSavedBotToken: Boolean(body.clearSavedBotToken),
+        allowedChatIds: Array.isArray(body.allowedChatIds)
+          ? body.allowedChatIds.map((v) => String(v))
+          : undefined,
+        notifyBackups: typeof body.notifyBackups === 'boolean' ? body.notifyBackups : undefined,
+        notifyServerEvents:
+          typeof body.notifyServerEvents === 'boolean' ? body.notifyServerEvents : undefined,
+        notifyConnection:
+          typeof body.notifyConnection === 'boolean' ? body.notifyConnection : undefined,
+        aiBaseUrl: typeof body.aiBaseUrl === 'string' ? body.aiBaseUrl : undefined,
+        aiModel: typeof body.aiModel === 'string' ? body.aiModel : undefined,
+        aiApiKey: typeof body.aiApiKey === 'string' ? body.aiApiKey : undefined,
+        clearSavedAiApiKey: Boolean(body.clearSavedAiApiKey),
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      if (!result.ok) {
+        res.status(result.status).json({ok: false, errorCode: 'INVALID_CONFIG', message: result.message});
+        return;
+      }
+      res.json({ok: true, status: result.status});
+    } catch {
+      res.status(500).json({
+        ok: false,
+        errorCode: 'TELEGRAM_SAVE_ERROR',
+        message: 'Telegram-Konfiguration konnte nicht gespeichert werden.',
+      });
+    }
+  });
+
+  app.post('/api/admin/telegram/toggle', async (req, res) => {
+    if (!requireAppHeader(req, res)) return;
+    const auth = await requireAdminSession(
+      req,
+      res,
+      'Nur Administratoren dürfen den Telegram-Bot starten oder stoppen.'
+    );
+    if (!auth) return;
+    const body = (req.body || {}) as {enabled?: boolean};
+    try {
+      const result = await telegramBot.toggleEnabled(Boolean(body.enabled));
+      res.setHeader('Cache-Control', 'no-store');
+      if (!result.ok) {
+        res.status(result.status).json({ok: false, errorCode: 'TOGGLE_ERROR', message: result.message});
+        return;
+      }
+      res.json({ok: true, status: result.status});
+    } catch {
+      res.status(500).json({
+        ok: false,
+        errorCode: 'TELEGRAM_TOGGLE_ERROR',
+        message: 'Bot-Status konnte nicht umgeschaltet werden.',
+      });
+    }
+  });
+
+  app.post('/api/admin/telegram/test', async (req, res) => {
+    if (!requireAppHeader(req, res)) return;
+    const auth = await requireAdminSession(
+      req,
+      res,
+      'Nur Administratoren dürfen Telegram-Testnachrichten senden.'
+    );
+    if (!auth) return;
+    try {
+      const result = await telegramBot.sendTestMessage();
+      const status = await telegramBot.getStatus();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({...result, status});
+    } catch {
+      res.status(500).json({
+        ok: false,
+        errorCode: 'TELEGRAM_TEST_ERROR',
+        message: 'Testnachricht konnte nicht gesendet werden.',
+      });
+    }
+  });
+
   const resolveEffectiveFhemConnection = async (
     body: FhemExecuteBody
   ): Promise<{ok: true; conn: ValidatedFhemConnection} | {ok: false; status: number; errorCode: string; message: string}> => {
@@ -1393,6 +1901,21 @@ async function createApp() {
         csrfTokenHeader: isValidAutoToken ? rawAutoToken : undefined,
         data: result.body,
       });
+
+      // Fire proactive Telegram alerts asynchronously for WebUI-triggered backups & server power actions
+      if (/^backup(\s|$)/i.test(cmd)) {
+        void telegramBot.notifyBackup({
+          ok: true,
+          trigger: 'WebUI (Backups)',
+          detail: result.body.trim().slice(0, 220),
+        });
+      } else if (/^shutdown(\s|$)/i.test(cmd)) {
+        void telegramBot.notifyServerEvent({
+          action: cmd,
+          trigger: 'WebUI (Server-Admin)',
+          detail: result.body.trim().slice(0, 180),
+        });
+      }
     } catch (err: unknown) {
       const error = err as NodeJS.ErrnoException & {message?: string};
       const code = error.code || '';
@@ -2095,216 +2618,25 @@ async function createApp() {
       timeoutMs?: number;
     };
 
-    const rawBaseUrl =
-      (typeof body.baseUrl === 'string' && body.baseUrl.trim()) ||
-      (process.env.AI_BASE_URL || '').trim();
-    const apiKey =
-      (typeof body.apiKey === 'string' && body.apiKey.trim()) ||
-      (process.env.AI_API_KEY || '').trim();
-    const model =
-      (typeof body.model === 'string' && body.model.trim()) ||
-      (process.env.AI_MODEL || '').trim();
-
-    if (!rawBaseUrl) {
-      res.status(400).json({
+    const result = await executeAiChatInternal(body);
+    if (!result.ok) {
+      res.status(result.httpStatus || 200).json({
         ok: false,
-        errorCode: 'MISSING_BASE_URL',
-        message: 'Bitte eine OpenAI-kompatible Basis-URL angeben (z. B. https://api.openai.com/v1).',
+        statusCode: result.statusCode,
+        latencyMs: result.latencyMs,
+        errorCode: result.errorCode,
+        message: result.message,
       });
       return;
     }
 
-    if (!model) {
-      res.status(400).json({
-        ok: false,
-        errorCode: 'MISSING_MODEL',
-        message: 'Bitte einen Modellnamen angeben (z. B. gpt-4o-mini, llama-3.3-70b-versatile).',
-      });
-      return;
-    }
-
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(rawBaseUrl);
-    } catch {
-      res.status(400).json({
-        ok: false,
-        errorCode: 'INVALID_URL',
-        message: 'Ungültige API-Basis-URL. Bitte vollständige URL inklusive https:// angeben.',
-      });
-      return;
-    }
-
-    if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
-      res.status(400).json({
-        ok: false,
-        errorCode: 'INVALID_PROTOCOL',
-        message: 'Es werden nur HTTP- und HTTPS-Endpunkte unterstützt.',
-      });
-      return;
-    }
-
-    const hostCheck = await validateTargetHost(parsedUrl.hostname, 'AI_ALLOWED_HOSTS');
-    if (!hostCheck.ok) {
-      res.status(400).json({
-        ok: false,
-        errorCode: hostCheck.code,
-        message:
-          hostCheck.code === 'PRIVATE_LAN_PROXY_BLOCKED' || hostCheck.code === 'BLOCKED_HOST'
-            ? 'Lokale Adressen (z. B. Ollama/LM Studio im LAN) sind über den Server-Proxy gesperrt. Schalte in den KI-Einstellungen auf „Direktverbindung (LAN)“ um oder gib den Host über AI_ALLOWED_HOSTS frei.'
-            : hostCheck.message,
-      });
-      return;
-    }
-
-    if (!Array.isArray(body.messages) || body.messages.length === 0) {
-      res.status(400).json({
-        ok: false,
-        errorCode: 'INVALID_MESSAGES',
-        message: 'Keine Chat-Nachrichten übermittelt.',
-      });
-      return;
-    }
-
-    const sanitizedMessages = body.messages
-      .filter(
-        (m) =>
-          m &&
-          typeof m.content === 'string' &&
-          (m.role === 'system' || m.role === 'user' || m.role === 'assistant')
-      )
-      .slice(-24)
-      .map((m) => ({
-        role: m.role,
-        content: m.content.slice(0, 32000),
-      }));
-
-    if (sanitizedMessages.length === 0) {
-      res.status(400).json({
-        ok: false,
-        errorCode: 'INVALID_MESSAGES',
-        message: 'Ungültiges Nachrichtenformat.',
-      });
-      return;
-    }
-
-    // Build /chat/completions endpoint cleanly without duplicating the suffix
-    const normalizedBase = parsedUrl.toString().replace(/\/+$/, '');
-    const endpoint = normalizedBase.endsWith('/chat/completions')
-      ? normalizedBase
-      : `${normalizedBase}/chat/completions`;
-
-    const timeoutMs = Math.min(60000, Math.max(5000, Number(body.timeoutMs) || 45000));
-    const temperature =
-      typeof body.temperature === 'number' && Number.isFinite(body.temperature)
-        ? Math.max(0, Math.min(1.5, body.temperature))
-        : 0.2;
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    const startedAt = Date.now();
-
-    try {
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      };
-      if (apiKey) {
-        headers.Authorization = `Bearer ${apiKey}`;
-      }
-
-      const upstream = await fetch(endpoint, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          model,
-          messages: sanitizedMessages,
-          temperature,
-        }),
-        signal: controller.signal,
-      });
-
-      const latencyMs = Date.now() - startedAt;
-      const rawText = await upstream.text();
-
-      let parsed: {
-        choices?: Array<{message?: {content?: string | Array<{type?: string; text?: string}>}}>;
-        model?: string;
-        usage?: {prompt_tokens?: number; completion_tokens?: number; total_tokens?: number};
-        error?: {message?: string; type?: string; code?: string};
-      } | null = null;
-      try {
-        parsed = JSON.parse(rawText);
-      } catch {
-        parsed = null;
-      }
-
-      if (!upstream.ok) {
-        const providerMsg = parsed?.error?.message;
-        let friendly = `KI-Endpunkt antwortete mit HTTP ${upstream.status}.`;
-        if (upstream.status === 401) {
-          friendly = 'API-Key ungültig oder nicht autorisiert (HTTP 401). Bitte Key prüfen.';
-        } else if (upstream.status === 403) {
-          friendly = 'Zugriff vom KI-Anbieter verweigert (HTTP 403).';
-        } else if (upstream.status === 404) {
-          friendly = `Endpunkt oder Modell „${model}“ nicht gefunden (HTTP 404). Basis-URL (meist mit /v1) prüfen.`;
-        } else if (upstream.status === 429) {
-          friendly = 'Rate-Limit oder Kontingent beim KI-Anbieter überschritten (HTTP 429).';
-        }
-        res.status(200).json({
-          ok: false,
-          statusCode: upstream.status,
-          latencyMs,
-          errorCode: `HTTP_${upstream.status}`,
-          message: providerMsg ? `${friendly} (${providerMsg.slice(0, 180)})` : friendly,
-        });
-        return;
-      }
-
-      const rawContent = parsed?.choices?.[0]?.message?.content;
-      const content =
-        typeof rawContent === 'string'
-          ? rawContent
-          : Array.isArray(rawContent)
-            ? rawContent.map((part) => part.text || '').join('\n')
-            : '';
-
-      if (!content.trim()) {
-        res.status(200).json({
-          ok: false,
-          statusCode: upstream.status,
-          latencyMs,
-          errorCode: 'EMPTY_RESPONSE',
-          message: 'Der KI-Endpunkt hat eine leere Antwort zurückgegeben.',
-        });
-        return;
-      }
-
-      res.json({
-        ok: true,
-        content,
-        model: parsed?.model || model,
-        usage: parsed?.usage || null,
-        latencyMs,
-      });
-    } catch (err: unknown) {
-      const error = err as {name?: string; message?: string};
-      if (error?.name === 'AbortError') {
-        res.status(200).json({
-          ok: false,
-          errorCode: 'TIMEOUT',
-          message: `Zeitüberschreitung nach ${Math.round(timeoutMs / 1000)} s. KI-Endpunkt antwortet nicht.`,
-        });
-        return;
-      }
-      res.status(200).json({
-        ok: false,
-        errorCode: 'NETWORK_ERROR',
-        message: 'Verbindung zum OpenAI-kompatiblen Endpunkt fehlgeschlagen. URL und Netzwerk prüfen.',
-      });
-    } finally {
-      clearTimeout(timer);
-    }
+    res.json({
+      ok: true,
+      content: result.content,
+      model: result.model,
+      usage: result.usage || null,
+      latencyMs: result.latencyMs,
+    });
   });
 
   const httpServer = http.createServer(app);
@@ -2400,11 +2732,12 @@ async function createApp() {
     shuttingDown = true;
     const forceExit = setTimeout(() => process.exit(0), 2000);
     forceExit.unref();
-    Promise.resolve(viteInstance?.close())
-      .catch(() => {})
-      .finally(() => {
-        httpServer.close(() => process.exit(0));
-      });
+    Promise.allSettled([
+      Promise.resolve(telegramBot.stop()),
+      Promise.resolve(viteInstance?.close()),
+    ]).finally(() => {
+      httpServer.close(() => process.exit(0));
+    });
   };
 
   process.on('SIGTERM', shutdown);

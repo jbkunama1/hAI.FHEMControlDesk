@@ -27,7 +27,8 @@ Moderne, deutschsprachige **Smart-Home-Weboberfläche & PWA** für [FHEM](https:
 - **Dashboard & Server-Zustandskarte:** Favoriten mit Drag & Drop, Raum-Galerie, KPI-Übersicht sowie Live-Anzeige von **CPU-Last, RAM-Verbrauch und Uptime** direkt über FHEM `readingsVal` (kompatibel mit `SYSMON`).
 - **Echte Verlaufsdiagramme (`DbLog` & `FileLog`):** Automatische Log-Erkennung, Dual-Achsen- und Raum-Vergleiche, Downsampling und CSV-Export.
 - **Benutzerkonten, Rollen & Profil-Sync:** Integriertes Login-Gate (`REQUIRE_LOGIN=true`), Admin-/Benutzer-Rollen, 30-Tage-`HttpOnly`-Sitzungen („Angemeldet bleiben“) und geräteübergreifende Synchronisation von Favoriten, Themes, Ansichten und Raumfotos (verschlüsselter Tresor mit `scrypt` + `AES-256-GCM`).
-- **FHEM-Administration & optionaler KI-Assistent:** Live-Konsole, `save`/Restart-Steuerung, Event-Monitor, `define`-Assistent, Zeitpläne (`at`/`WeekdayTimer`/`DOIF`) und OpenAI-/Ollama-kompatibler KI-Assistent mit Bestätigungsdialog für schreibende Befehle.
+- **FHEM-Administration, Backups & KI-Assistent:** Live-Konsole, `save`/Restart-Steuerung, Backups inkl. `.tar.gz`-Direktdownload, Event-Monitor, `define`-Assistent, Zeitpläne (`at`/`WeekdayTimer`/`DOIF`) und OpenAI-/Ollama-kompatibler KI-Assistent mit Bestätigungsdialog für schreibende Befehle.
+- **Telegram-Bot (KI & Admin-Steuerung):** Integrierter Long-Polling-Bot ohne offene Ports – Freitext direkt an die KI mit Live-FHEM-Kontext, Admin-Slash-Befehle (`/status`, `/fhem`, `/devices`, `/save`, `/backup`, `/backups`, `/restart`, `/shutdown`, `/users`, `/clear`), Inline-Bestätigungsbuttons für kritische Befehle sowie proaktive Push-Alerts (Backups, Server-Events, Verbindungsabbruch), konfigurierbar per `.env` und im Admin-Tab.
 - **Eingebaute Test-Instanz:** 201 simulierte Smart-Home-Geräte (inkl. 108 ZigBee-Geräte) zum sofortigen Ausprobieren ohne echten FHEM-Server.
 
 ---
@@ -37,8 +38,9 @@ Moderne, deutschsprachige **Smart-Home-Weboberfläche & PWA** für [FHEM](https:
 | Pfad | Beschreibung |
 | :--- | :--- |
 | `src/` | React-19-Frontend (PWA, dedizierte Mobil-/Desktop-Views, Recharts-Historie, Material-3-Themes) |
-| `server.ts` | Express-Backend: Auth/Profil/Admin-API, FHEM-Befehls- & Longpoll-SSE-Proxy, AI-Proxy, `/api/health` |
+| `server.ts` | Express-Backend: Auth/Profil/Admin-API, FHEM-Befehls-, Backup-Download- & Longpoll-SSE-Proxy, AI-Proxy, Telegram-Admin-API, `/api/health` |
 | `server/userStore.ts` | Dateibasierte Benutzer-, Session- & `AES-256-GCM`-Tresor-Persistenz in `DATA_DIR` (`/app/data`) |
+| `server/telegramBot.ts` | Serverseitiger Telegram-Long-Polling-Bot (Chat-Allowlist, KI-Orchestrierung, Admin-Slash-Befehle, Inline-Bestätigungen, Push-Alerts) |
 | `Dockerfile` | Multi-Stage-Build (`linux/amd64` + `linux/arm64`), Non-Root-User `node`, Healthcheck auf `/api/health` |
 | `docker-compose.stack.yml` | **All-in-One-Stack:** FHEM (`fhem/fhem:latest`) + FHEM Control Desk im isolierten internen Netz (Port `8083` nicht exponiert) |
 | `docker-compose.yml` | **Sidecar-Integration** für bestehende FHEM-Server (Docker-Netzwerk, `host.docker.internal` oder LAN-IP) |
@@ -116,9 +118,20 @@ Vollständige Vorlage mit Kommentaren: [`.env.example`](./.env.example).
 | `PORT` / `HOST` | `3000` / `0.0.0.0` | HTTP-Listen-Port und Bind-Adresse. |
 | `NODE_ENV` | `development` | Im Container `production` (serviert `dist/`, aktiviert optionales Basic Auth). |
 | `TZ` | `Europe/Berlin` | Zeitzone im Container. |
-| `AI_BASE_URL` / `AI_API_KEY` / `AI_MODEL` | *(leer)* | Optionale Server-Standardwerte für OpenAI-kompatible KI-Endpunkte (z. B. OpenAI, OpenRouter, Ollama). |
+| `AI_BASE_URL` / `AI_API_KEY` / `AI_MODEL` | *(leer)* | Optionale Server-Standardwerte für OpenAI-kompatible KI-Endpunkte (z. B. OpenAI, OpenRouter, Ollama) – auch vom Telegram-Bot genutzt. |
 | `AI_ALLOWED_HOSTS` | *(leer)* | Kommagetrennte LAN-Hosts/-IPs für lokale KI-Server (z. B. Ollama / LM Studio). |
 | `APP_URL` | *(leer)* | Optionale öffentliche App-URL (Dokumentation / Metadaten). |
+
+### Telegram-Bot (`.env` & Admin-Einstellungen)
+
+| Variable | Default | Beschreibung |
+| :--- | :--- | :--- |
+| `TELEGRAM_ENABLED` | `false` | Aktiviert den integrierten Telegram-Long-Polling-Bot beim Start (oder live in **Einstellungen → Telegram-Bot**). |
+| `TELEGRAM_BOT_TOKEN` | *(leer)* | Bot-Token vom Telegram `@BotFather` (bleibt ausschließlich auf dem Server). |
+| `TELEGRAM_ALLOWED_CHAT_IDS` | *(leer)* | Kommagetrennte Liste autorisierter Admin-Chat-IDs (fail-closed: ohne Chat-ID werden alle Nachrichten ignoriert). |
+| `TELEGRAM_NOTIFY_BACKUPS` | `true` | Sendet proaktive Push-Meldungen bei abgeschlossenen oder fehlgeschlagenen FHEM-Backups. |
+| `TELEGRAM_NOTIFY_SERVER_EVENTS` | `true` | Sendet Push-Meldungen bei FHEM-Neustart, Shutdown und kritischen Admin-Aktionen. |
+| `TELEGRAM_NOTIFY_CONNECTION` | `true` | Überwacht die FHEM-Erreichbarkeit (60s-Check mit Entprellung) und meldet Ausfall sowie Wiederherstellung. |
 
 ---
 

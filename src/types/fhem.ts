@@ -301,3 +301,66 @@ export interface SyncedUserProfile {
   updatedAt?: string;
 }
 
+export type TelegramActivityKind = 'info' | 'command' | 'ai' | 'alert' | 'error';
+
+export interface TelegramActivityItem {
+  id: string;
+  timestamp: string;
+  kind: TelegramActivityKind;
+  chatId?: string;
+  summary: string;
+}
+
+export interface TelegramConfigPublic {
+  enabled: boolean;
+  hasBotToken: boolean;
+  botTokenSource: 'saved' | 'env' | 'none';
+  allowedChatIds: string[];
+  allowedChatIdsSource: 'saved' | 'env' | 'none';
+  notifyBackups: boolean;
+  notifyServerEvents: boolean;
+  notifyConnection: boolean;
+  aiBaseUrl: string;
+  aiModel: string;
+  hasAiApiKey: boolean;
+  aiSource: 'saved' | 'env' | 'none';
+  envDefaults: {
+    enabled: boolean;
+    hasBotToken: boolean;
+    allowedChatIdsCount: number;
+    hasAiConfig: boolean;
+  };
+  updatedAt: string | null;
+}
+
+export interface TelegramStatusSnapshot {
+  running: boolean;
+  state: 'running' | 'stopped' | 'error';
+  botUsername: string | null;
+  botFirstName: string | null;
+  lastError: string | null;
+  lastPollAt: string | null;
+  fhemReady: boolean;
+  fhemTargetDisplay: string | null;
+  aiReady: boolean;
+  aiModelEffective: string | null;
+  pendingConfirmations: number;
+  config: TelegramConfigPublic;
+  activity: TelegramActivityItem[];
+}
+
+export interface TelegramConfigUpdatePayload {
+  enabled?: boolean;
+  botToken?: string;
+  clearSavedBotToken?: boolean;
+  allowedChatIds?: string[];
+  notifyBackups?: boolean;
+  notifyServerEvents?: boolean;
+  notifyConnection?: boolean;
+  aiBaseUrl?: string;
+  aiModel?: string;
+  aiApiKey?: string;
+  clearSavedAiApiKey?: boolean;
+}
+
+

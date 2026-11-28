@@ -1,4 +1,12 @@
-import type {AuthStatus, ManagedFhemInfo, SyncedUserProfile, UserAccount, UserRole} from '../types/fhem';
+import type {
+  AuthStatus,
+  ManagedFhemInfo,
+  SyncedUserProfile,
+  TelegramConfigUpdatePayload,
+  TelegramStatusSnapshot,
+  UserAccount,
+  UserRole,
+} from '../types/fhem';
 
 // Keep session token strictly in JS memory (never localStorage or sessionStorage)
 let activeSessionToken: string | null = null;
@@ -271,6 +279,108 @@ export async function adminDeleteUser(userId: string): Promise<{ok: boolean; mes
       return {ok: false, message: json.message || 'Benutzer konnte nicht gelöscht werden.'};
     }
     return {ok: true};
+  } catch {
+    return {ok: false, message: 'Server nicht erreichbar.'};
+  }
+}
+
+export async function adminGetTelegramStatus(): Promise<{
+  ok: boolean;
+  status?: TelegramStatusSnapshot;
+  message?: string;
+}> {
+  try {
+    const res = await fetch('/api/admin/telegram', {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: buildHeaders(false),
+    });
+    const json = (await res.json()) as {
+      ok?: boolean;
+      status?: TelegramStatusSnapshot;
+      message?: string;
+    };
+    if (!res.ok || !json.ok || !json.status) {
+      return {ok: false, message: json.message || 'Telegram-Status konnte nicht geladen werden.'};
+    }
+    return {ok: true, status: json.status};
+  } catch {
+    return {ok: false, message: 'Server nicht erreichbar.'};
+  }
+}
+
+export async function adminSaveTelegramConfig(
+  payload: TelegramConfigUpdatePayload
+): Promise<{ok: boolean; status?: TelegramStatusSnapshot; message?: string}> {
+  try {
+    const res = await fetch('/api/admin/telegram', {
+      method: 'PUT',
+      credentials: 'same-origin',
+      headers: buildHeaders(true),
+      body: JSON.stringify(payload),
+    });
+    const json = (await res.json()) as {
+      ok?: boolean;
+      status?: TelegramStatusSnapshot;
+      message?: string;
+    };
+    if (!res.ok || !json.ok || !json.status) {
+      return {ok: false, message: json.message || 'Telegram-Konfiguration konnte nicht gespeichert werden.'};
+    }
+    return {ok: true, status: json.status};
+  } catch {
+    return {ok: false, message: 'Server nicht erreichbar.'};
+  }
+}
+
+export async function adminToggleTelegram(
+  enabled: boolean
+): Promise<{ok: boolean; status?: TelegramStatusSnapshot; message?: string}> {
+  try {
+    const res = await fetch('/api/admin/telegram/toggle', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: buildHeaders(true),
+      body: JSON.stringify({enabled}),
+    });
+    const json = (await res.json()) as {
+      ok?: boolean;
+      status?: TelegramStatusSnapshot;
+      message?: string;
+    };
+    if (!res.ok || !json.ok || !json.status) {
+      return {ok: false, message: json.message || 'Telegram-Bot konnte nicht umgeschaltet werden.'};
+    }
+    return {ok: true, status: json.status};
+  } catch {
+    return {ok: false, message: 'Server nicht erreichbar.'};
+  }
+}
+
+export async function adminTestTelegram(): Promise<{
+  ok: boolean;
+  message: string;
+  deliveredCount?: number;
+  status?: TelegramStatusSnapshot;
+}> {
+  try {
+    const res = await fetch('/api/admin/telegram/test', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: buildHeaders(false),
+    });
+    const json = (await res.json()) as {
+      ok?: boolean;
+      message?: string;
+      deliveredCount?: number;
+      status?: TelegramStatusSnapshot;
+    };
+    return {
+      ok: Boolean(res.ok && json.ok),
+      message: json.message || (res.ok && json.ok ? 'Testnachricht gesendet.' : 'Test fehlgeschlagen.'),
+      deliveredCount: json.deliveredCount,
+      status: json.status,
+    };
   } catch {
     return {ok: false, message: 'Server nicht erreichbar.'};
   }

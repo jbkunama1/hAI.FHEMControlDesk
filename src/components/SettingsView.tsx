@@ -2,6 +2,7 @@ import React, {useEffect, useMemo, useState} from 'react';
 import {
   AlertTriangle,
   Archive,
+  Bot,
   Check,
   CheckCircle2,
   Copy,
@@ -56,6 +57,7 @@ import {BackupsSection} from './BackupsSection';
 import {PWAInstallButton} from './PWAInstallButton';
 import {ProfileAdminSection} from './ProfileAdminSection';
 import {SmartVisualImage} from './SmartVisualImage';
+import {TelegramAdminSection} from './TelegramAdminSection';
 import {ThemeGallery} from './ThemePicker';
 
 export interface ConnectionTestOutcome {
@@ -106,7 +108,7 @@ interface SettingsViewProps {
   onRefreshAuthStatus: () => Promise<void>;
 }
 
-export type SettingsSection = 'connection' | 'profile' | 'admin' | 'backups' | 'logs' | 'app';
+export type SettingsSection = 'connection' | 'profile' | 'admin' | 'backups' | 'telegram' | 'logs' | 'app';
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   config,
@@ -345,13 +347,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       </div>
 
       {/* Section Tabs */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5 rounded-2xl border theme-surface p-1.5">
+      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-1.5 rounded-2xl border theme-surface p-1.5">
         {(
           [
             {id: 'connection', label: 'Server & Tresor', icon: Server},
             {id: 'profile', label: 'Profil & Benutzer', icon: Users},
             {id: 'admin', label: 'Server-Admin', icon: Terminal},
             {id: 'backups', label: 'Backups', icon: Archive},
+            {id: 'telegram', label: 'Telegram-Bot', icon: Bot},
             {id: 'logs', label: 'Events & Logfile', icon: FileText},
             {id: 'app', label: 'Design & Bilder', icon: Sun},
           ] as const
@@ -1417,6 +1420,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           isLocalMode={config.mode === 'local_instance'}
           onExecuteCommand={onExecuteConsoleCommand}
           onAfterSaveConfig={() => void onReloadLogs()}
+        />
+      )}
+
+      {/* SECTION 2c: TELEGRAM BOT (ADMIN) */}
+      {section === 'telegram' && (
+        <TelegramAdminSection
+          authStatus={authStatus}
+          currentUser={currentUser}
+          onOpenAccountModal={onOpenAccountModal}
         />
       )}
 
