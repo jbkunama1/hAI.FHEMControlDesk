@@ -1,9 +1,83 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type {UserAccount} from '../src/types/fhem';
+import type {
+  TelegramCommandPermissionRule,
+  TelegramCommandPermissions,
+  TelegramSlashCommandId,
+  UserAccount,
+} from '../src/types/fhem';
 
 export type TelegramActivityKind = 'info' | 'command' | 'ai' | 'alert' | 'error';
+
+export const TELEGRAM_SLASH_COMMAND_IDS: readonly TelegramSlashCommandId[] = [
+  'status',
+  'devices',
+  'fhem',
+  'save',
+  'backup',
+  'backups',
+  'restart',
+  'shutdown',
+  'users',
+  'clear',
+] as const;
+
+const TELEGRAM_SLASH_COMMAND_META: Record<
+  TelegramSlashCommandId,
+  {syntax: string; menuDesc: string; helpDesc: string}
+> = {
+  status: {
+    syntax: '/status',
+    menuDesc: 'FHEM- & Server-Status anzeigen',
+    helpDesc: 'FHEM-Status, Geräte & Serverwerte',
+  },
+  devices: {
+    syntax: '/devices [filter]',
+    menuDesc: 'Geräte suchen & Status prüfen',
+    helpDesc: 'Geräte nach Name oder Raum anzeigen',
+  },
+  fhem: {
+    syntax: '/fhem &lt;befehl&gt;',
+    menuDesc: 'FHEM-Befehl direkt ausführen',
+    helpDesc: 'FHEM-Befehl direkt ausführen',
+  },
+  save: {
+    syntax: '/save',
+    menuDesc: 'fhem.cfg speichern',
+    helpDesc: '<code>fhem.cfg</code> speichern',
+  },
+  backup: {
+    syntax: '/backup',
+    menuDesc: 'Neues FHEM-Backup starten',
+    helpDesc: 'Neues FHEM-Backup anfordern',
+  },
+  backups: {
+    syntax: '/backups',
+    menuDesc: 'Letzte Server-Backups auflisten',
+    helpDesc: 'Letzte Backups vom Server auflisten',
+  },
+  restart: {
+    syntax: '/restart',
+    menuDesc: 'FHEM kontrolliert neu starten',
+    helpDesc: 'FHEM neu starten (mit Bestätigung)',
+  },
+  shutdown: {
+    syntax: '/shutdown',
+    menuDesc: 'FHEM herunterfahren',
+    helpDesc: 'FHEM herunterfahren (mit Bestätigung)',
+  },
+  users: {
+    syntax: '/users',
+    menuDesc: 'App-Benutzer & Rollen anzeigen',
+    helpDesc: 'App-Benutzer & Rollen anzeigen',
+  },
+  clear: {
+    syntax: '/clear',
+    menuDesc: 'KI-Chat-Verlauf zurücksetzen',
+    helpDesc: 'KI-Chat-Verlauf zurücksetzen',
+  },
+};
 
 export interface TelegramActivityItem {
   id: string;
@@ -22,6 +96,7 @@ export interface TelegramConfigPublic {
   notifyBackups: boolean;
   notifyServerEvents: boolean;
   notifyConnection: boolean;
+  commandPermissions: TelegramCommandPermissions;
   aiBaseUrl: string;
   aiModel: string;
   hasAiApiKey: boolean;
@@ -59,6 +134,9 @@ export interface TelegramConfigUpdateInput {
   notifyBackups?: boolean;
   notifyServerEvents?: boolean;
   notifyConnection?: boolean;
+  commandPermissions?: Partial<
+    Record<TelegramSlashCommandId, Partial<TelegramCommandPermissionRule>>
+  >;
   aiBaseUrl?: string;
   aiModel?: string;
   aiApiKey?: string;
@@ -78,6 +156,7 @@ interface StoredTelegramConfigFile {
   notifyBackups?: boolean;
   notifyServerEvents?: boolean;
   notifyConnection?: boolean;
+  commandPermissions?: TelegramCommandPermissions;
   aiBaseUrl?: string;
   aiModel?: string;
   encryptedBotToken?: EncryptedSecretBlob | null;
@@ -94,6 +173,7 @@ interface EffectiveTelegramConfig {
   notifyBackups: boolean;
   notifyServerEvents: boolean;
   notifyConnection: boolean;
+  commandPermissions: TelegramCommandPermissions;
   aiBaseUrl: string;
   aiModel: string;
   aiApiKey: string;
@@ -205,6 +285,44 @@ function parseChatIdsList(input: string | string[] | undefined): string[] {
     if (out.length >= 25) break;
   }
   return out;
+}
+
+function createDefaultCommandPermissions(): TelegramCommandPermissions {
+  const result = {} as TelegramCommandPermissions;
+  for (const id of TELEGRAM_SLASH_COMMAND_IDS) {
+    result[id] = {enabled: true, scope: 'all', allowedChatIds: []};
+  }
+  return result;
+}
+
+function sanitizeCommandPermissions(
+  raw: unknown,
+  fallback?: TelegramCommandPermissions
+): TelegramCommandPermissions {
+  const base = fallback ? {...fallback} : createDefaultCommandPermissions();
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const result = {} as TelegramCommandPermissions;
+  for (const id of TELEGRAM_SLASH_COMMAND_IDS) {
+    const prevRule = base[id] || {enabled: true, scope: 'all' as const, allowedChatIds: []};
+    const entry = obj[id];
+    if (entry && typeof entry === 'object') {
+      const rec = entry as Record<string, unknown>;
+      const enabled = typeof rec.enabled === 'boolean' ? rec.enabled : prevRule.enabled;
+      const scope: 'all' | 'specific' =
+        rec.scope === 'specific' ? 'specific' : rec.scope === 'all' ? 'all' : prevRule.scope;
+      const allowedChatIds = Array.isArray(rec.allowedChatIds)
+        ? parseChatIdsList(rec.allowedChatIds as string[])
+        : prevRule.allowedChatIds;
+      result[id] = {enabled, scope, allowedChatIds};
+    } else {
+      result[id] = {
+        enabled: prevRule.enabled,
+        scope: prevRule.scope,
+        allowedChatIds: [...prevRule.allowedChatIds],
+      };
+    }
+  }
+  return result;
 }
 
 function escapeHtml(text: string): string {
@@ -491,6 +609,7 @@ export class TelegramBotService {
         typeof saved?.notifyConnection === 'boolean'
           ? saved.notifyConnection
           : env.envNotifyConnection,
+      commandPermissions: sanitizeCommandPermissions(saved?.commandPermissions),
       aiBaseUrl,
       aiModel,
       aiApiKey,
@@ -548,6 +667,7 @@ export class TelegramBotService {
         notifyBackups: eff.notifyBackups,
         notifyServerEvents: eff.notifyServerEvents,
         notifyConnection: eff.notifyConnection,
+        commandPermissions: eff.commandPermissions,
         aiBaseUrl: this.storedConfig?.aiBaseUrl ?? '',
         aiModel: this.storedConfig?.aiModel ?? '',
         hasAiApiKey: Boolean(eff.aiApiKey),
@@ -617,6 +737,10 @@ export class TelegramBotService {
         typeof input.notifyConnection === 'boolean'
           ? input.notifyConnection
           : prev?.notifyConnection,
+      commandPermissions:
+        input.commandPermissions !== undefined
+          ? sanitizeCommandPermissions(input.commandPermissions, prev?.commandPermissions)
+          : prev?.commandPermissions,
       aiBaseUrl:
         typeof input.aiBaseUrl === 'string' ? input.aiBaseUrl.trim() : prev?.aiBaseUrl,
       aiModel: typeof input.aiModel === 'string' ? input.aiModel.trim() : prev?.aiModel,
@@ -637,17 +761,32 @@ export class TelegramBotService {
       next.encryptedAiApiKey = this.encryptSecret(input.aiApiKey.trim());
     }
 
-    await this.persistStoredConfig(next);
-    this.pushActivity('info', 'Telegram-Konfiguration durch Administrator aktualisiert.');
+    const tokenChanged = Boolean(
+      input.clearSavedBotToken || (typeof input.botToken === 'string' && input.botToken.trim())
+    );
+    const enabledExplicitlyChanged = typeof input.enabled === 'boolean';
 
-    await this.stop();
+    await this.persistStoredConfig(next);
+    this.pushActivity(
+      'info',
+      input.commandPermissions !== undefined && !tokenChanged && !enabledExplicitlyChanged
+        ? 'Telegram-Befehlsberechtigungen durch Administrator aktualisiert.'
+        : 'Telegram-Konfiguration durch Administrator aktualisiert.'
+    );
+
     const eff = this.resolveEffectiveConfig();
-    if (eff.enabled) {
-      if (!eff.botToken) {
-        this.state = 'error';
-        this.lastError = 'Bot aktiviert, aber kein Telegram Bot-Token konfiguriert.';
-      } else {
-        await this.start();
+    if (!tokenChanged && this.running && eff.enabled && eff.botToken) {
+      // Keep Long-Polling alive seamlessly and refresh Telegram's command menu immediately
+      void this.registerBotCommands(eff.botToken, eff.commandPermissions);
+    } else {
+      await this.stop();
+      if (eff.enabled) {
+        if (!eff.botToken) {
+          this.state = 'error';
+          this.lastError = 'Bot aktiviert, aber kein Telegram Bot-Token konfiguriert.';
+        } else {
+          await this.start();
+        }
       }
     }
 
@@ -708,8 +847,8 @@ export class TelegramBotService {
       `Telegram-Bot @${this.botUsername || 'Bot'} gestartet (Long-Polling aktiv, ${cfg.allowedChatIds.length} Chat-IDs).`
     );
 
-    // Register slash commands in Telegram menu (non-fatal)
-    void this.registerBotCommands(cfg.botToken);
+    // Register enabled slash commands in Telegram menu (non-fatal)
+    void this.registerBotCommands(cfg.botToken, cfg.commandPermissions);
 
     this.pollAbort = new AbortController();
     this.pollLoopPromise = this.runPollingLoop(this.pollAbort.signal);
@@ -737,25 +876,21 @@ export class TelegramBotService {
     }
   }
 
-  private async registerBotCommands(token: string): Promise<void> {
+  private async registerBotCommands(
+    token: string,
+    permissions: TelegramCommandPermissions
+  ): Promise<void> {
+    const commands: Array<{command: string; description: string}> =
+      TELEGRAM_SLASH_COMMAND_IDS.filter((id) => permissions[id]?.enabled).map((id) => ({
+        command: id,
+        description: TELEGRAM_SLASH_COMMAND_META[id].menuDesc,
+      }));
+    commands.push({command: 'help', description: 'Verfügbare Befehle anzeigen'});
+
     await this.callTelegramApi(
       token,
       'setMyCommands',
-      {
-        commands: [
-          {command: 'status', description: 'FHEM- & Server-Status anzeigen'},
-          {command: 'devices', description: 'Geräte suchen & Status prüfen'},
-          {command: 'fhem', description: 'FHEM-Befehl direkt ausführen'},
-          {command: 'save', description: 'fhem.cfg speichern'},
-          {command: 'backup', description: 'Neues FHEM-Backup starten'},
-          {command: 'backups', description: 'Letzte Server-Backups auflisten'},
-          {command: 'restart', description: 'FHEM kontrolliert neu starten'},
-          {command: 'shutdown', description: 'FHEM herunterfahren'},
-          {command: 'users', description: 'App-Benutzer & Rollen anzeigen'},
-          {command: 'clear', description: 'KI-Chat-Verlauf zurücksetzen'},
-          {command: 'help', description: 'Alle Befehle anzeigen'},
-        ],
-      },
+      {commands},
       undefined,
       10_000
     );
@@ -878,6 +1013,21 @@ export class TelegramBotService {
     await this.handleAiFreeText(chatId, text, cfg);
   }
 
+  private isCommandAllowedForChat(
+    cmdId: TelegramSlashCommandId,
+    chatId: string,
+    cfg: EffectiveTelegramConfig
+  ): {allowed: true} | {allowed: false; reason: 'disabled' | 'forbidden'} {
+    const rule = cfg.commandPermissions[cmdId];
+    if (!rule || !rule.enabled) {
+      return {allowed: false, reason: 'disabled'};
+    }
+    if (rule.scope === 'specific' && !rule.allowedChatIds.includes(chatId)) {
+      return {allowed: false, reason: 'forbidden'};
+    }
+    return {allowed: true};
+  }
+
   private async handleSlashCommand(
     chatId: string,
     rawText: string,
@@ -889,27 +1039,49 @@ export class TelegramBotService {
     const cmd = rawCmd.split('@')[0];
     const arg = spaceIdx === -1 ? '' : rawText.slice(spaceIdx + 1).trim();
 
+    const cmdKey = cmd.slice(1) as TelegramSlashCommandId;
+    if ((TELEGRAM_SLASH_COMMAND_IDS as readonly string[]).includes(cmdKey)) {
+      const check = this.isCommandAllowedForChat(cmdKey, chatId, cfg);
+      if (!check.allowed) {
+        this.pushActivity(
+          'alert',
+          check.reason === 'disabled'
+            ? `Deaktivierter Befehl ${cmd} blockiert.`
+            : `Befehl ${cmd} für Chat-ID ${chatId} nicht freigegeben.`,
+          chatId
+        );
+        await this.sendTelegramMessage(
+          cfg.botToken,
+          chatId,
+          check.reason === 'disabled'
+            ? `🚫 Der Befehl <code>${escapeHtml(cmd)}</code> ist in den Admin-Einstellungen deaktiviert.`
+            : `🔒 Keine Berechtigung für <code>${escapeHtml(cmd)}</code> in diesem Chat.`
+        );
+        return;
+      }
+    }
+
     this.pushActivity('command', `Befehl ${cmd}${arg ? ` ${arg.slice(0, 60)}` : ''}`, chatId);
 
     switch (cmd) {
       case '/start':
       case '/help': {
+        const permittedCmdLines = TELEGRAM_SLASH_COMMAND_IDS.filter(
+          (id) => this.isCommandAllowedForChat(id, chatId, cfg).allowed
+        ).map((id) => {
+          const meta = TELEGRAM_SLASH_COMMAND_META[id];
+          return `• <code>${meta.syntax}</code> – ${meta.helpDesc}`;
+        });
+
         const helpText = [
           '<b>FHEM Control Desk · Admin-Bot</b>',
           '',
           'Schreibe einfach eine <b>Freitext-Nachricht</b>, um direkt mit der KI dein Smart Home zu steuern oder abzufragen.',
           '',
-          '<b>Direkte Admin-Befehle:</b>',
-          '• <code>/status</code> – FHEM-Status, Geräte & Serverwerte',
-          '• <code>/devices [filter]</code> – Geräte nach Name oder Raum anzeigen',
-          '• <code>/fhem &lt;befehl&gt;</code> – FHEM-Befehl direkt ausführen',
-          '• <code>/save</code> – <code>fhem.cfg</code> speichern',
-          '• <code>/backup</code> – Neues FHEM-Backup anfordern',
-          '• <code>/backups</code> – Letzte Backups vom Server auflisten',
-          '• <code>/restart</code> – FHEM neu starten (mit Bestätigung)',
-          '• <code>/shutdown</code> – FHEM herunterfahren (mit Bestätigung)',
-          '• <code>/users</code> – App-Benutzer & Rollen anzeigen',
-          '• <code>/clear</code> – KI-Chat-Verlauf zurücksetzen',
+          '<b>Für diesen Chat freigegebene Befehle:</b>',
+          ...(permittedCmdLines.length > 0
+            ? permittedCmdLines
+            : ['<i>Aktuell sind keine Slash-Befehle für diesen Chat aktiviert.</i>']),
         ].join('\n');
         await this.sendTelegramMessage(cfg.botToken, chatId, helpText);
         return;

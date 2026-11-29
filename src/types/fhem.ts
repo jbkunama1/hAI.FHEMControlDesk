@@ -311,6 +311,29 @@ export interface TelegramActivityItem {
   summary: string;
 }
 
+export type TelegramSlashCommandId =
+  | 'status'
+  | 'devices'
+  | 'fhem'
+  | 'save'
+  | 'backup'
+  | 'backups'
+  | 'restart'
+  | 'shutdown'
+  | 'users'
+  | 'clear';
+
+export interface TelegramCommandPermissionRule {
+  enabled: boolean;
+  scope: 'all' | 'specific';
+  allowedChatIds: string[];
+}
+
+export type TelegramCommandPermissions = Record<
+  TelegramSlashCommandId,
+  TelegramCommandPermissionRule
+>;
+
 export interface TelegramConfigPublic {
   enabled: boolean;
   hasBotToken: boolean;
@@ -320,6 +343,7 @@ export interface TelegramConfigPublic {
   notifyBackups: boolean;
   notifyServerEvents: boolean;
   notifyConnection: boolean;
+  commandPermissions: TelegramCommandPermissions;
   aiBaseUrl: string;
   aiModel: string;
   hasAiApiKey: boolean;
@@ -357,6 +381,7 @@ export interface TelegramConfigUpdatePayload {
   notifyBackups?: boolean;
   notifyServerEvents?: boolean;
   notifyConnection?: boolean;
+  commandPermissions?: Partial<Record<TelegramSlashCommandId, Partial<TelegramCommandPermissionRule>>>;
   aiBaseUrl?: string;
   aiModel?: string;
   aiApiKey?: string;

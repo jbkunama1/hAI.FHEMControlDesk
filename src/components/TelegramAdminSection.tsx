@@ -20,13 +20,13 @@ import {
   Shield,
   Sparkles,
   Square,
-  Terminal,
   Trash2,
   X,
 } from 'lucide-react';
 import type {
   AuthStatus,
   TelegramActivityKind,
+  TelegramCommandPermissions,
   TelegramStatusSnapshot,
   UserAccount,
 } from '../types/fhem';
@@ -36,25 +36,13 @@ import {
   adminTestTelegram,
   adminToggleTelegram,
 } from '../lib/profileClient';
+import {TelegramCommandPermissionsPanel} from './TelegramCommandPermissionsPanel';
 
 interface TelegramAdminSectionProps {
   authStatus: AuthStatus;
   currentUser: UserAccount | null;
   onOpenAccountModal: () => void;
 }
-
-const SLASH_COMMANDS = [
-  {cmd: '/status', desc: 'FHEM-Erreichbarkeit, Gerätezahl, Störungen & SYSMON-Werte'},
-  {cmd: '/devices [filter]', desc: 'Geräte nach Raum, Alias oder Name durchsuchen'},
-  {cmd: '/fhem <befehl>', desc: 'Beliebigen FHEM-Befehl direkt ausführen (kritische Befehle mit Bestätigung)'},
-  {cmd: '/save', desc: 'Aktuelle Konfiguration in fhem.cfg sichern'},
-  {cmd: '/backup', desc: 'Neues FHEM-Backup auf dem Server anfordern'},
-  {cmd: '/backups', desc: 'Letzte erstellte Backup-Archive vom Server auflisten'},
-  {cmd: '/restart', desc: 'Kontrollierter FHEM-Neustart (mit Inline-Bestätigungsbutton)'},
-  {cmd: '/shutdown', desc: 'FHEM herunterfahren (mit Inline-Bestätigungsbutton)'},
-  {cmd: '/users', desc: 'Angelegte Benutzerkonten und Rollen in FHEM Control Desk anzeigen'},
-  {cmd: '/clear', desc: 'KI-Gesprächsverlauf für den aktuellen Chat zurücksetzen'},
-];
 
 function formatActivityTime(iso: string): string {
   try {
@@ -809,33 +797,29 @@ export const TelegramAdminSection: React.FC<TelegramAdminSectionProps> = ({
         </div>
       </form>
 
-      {/* Two-Column Bottom: Slash Commands Reference + Recent Activity */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-        <div className="rounded-2xl border theme-surface p-5 space-y-3">
-          <div className="flex items-center gap-2">
-            <Terminal className="h-4 w-4 text-slate-500 dark:text-slate-400" />
-            <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Telegram-Befehle & Freitext-KI
-            </h3>
-          </div>
-          <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-            Jede normale Nachricht ohne Schrägstrich geht direkt mit Live-FHEM-Gerätekontext an die KI. Kritische Befehle (<code className="font-mono">delete</code>, <code className="font-mono">shutdown</code>, <code className="font-mono">restart</code>) zeigen immer einen Bestätigungs-Button im Chat.
-          </p>
-          <div className="divide-y theme-border rounded-xl border theme-border">
-            {SLASH_COMMANDS.map((item) => (
-              <div key={item.cmd} className="flex flex-col sm:flex-row sm:items-center justify-between gap-1 px-3 py-2 text-xs">
-                <code className="font-mono font-semibold text-slate-900 dark:text-slate-100">
-                  {item.cmd}
-                </code>
-                <span className="text-[11px] text-slate-500 dark:text-slate-400 sm:text-right">
-                  {item.desc}
-                </span>
-              </div>
-            ))}
-          </div>
-        </div>
+      {/* Slash Commands Activation & Per-Chat-ID Permissions Manager */}
+      <TelegramCommandPermissionsPanel
+        permissions={status?.config.commandPermissions}
+        allowedChatIds={allowedChatIds}
+        onSavePermissions={async (next: TelegramCommandPermissions) => {
+          const res = await adminSaveTelegramConfig({commandPermissions: next});
+          if (res.ok && res.status) {
+            hydrateFromSnapshot(res.status);
+            return {
+              ok: true,
+              message:
+                'Slash-Befehle & Chat-ID-Berechtigungen gespeichert und live im Bot übernommen.',
+            };
+          }
+          return {
+            ok: false,
+            message: res.message || 'Berechtigungen konnten nicht gespeichert werden.',
+          };
+        }}
+      />
 
-        <div className="rounded-2xl border theme-surface p-5 space-y-3">
+      {/* Recent Activity Log */}
+      <div className="rounded-2xl border theme-surface p-5 space-y-3">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Activity className="h-4 w-4 text-slate-500 dark:text-slate-400" />
@@ -888,7 +872,6 @@ export const TelegramAdminSection: React.FC<TelegramAdminSectionProps> = ({
               })}
             </div>
           )}
-        </div>
       </div>
     </div>
   );

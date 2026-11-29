@@ -1619,6 +1619,10 @@ async function createApp() {
           typeof body.notifyServerEvents === 'boolean' ? body.notifyServerEvents : undefined,
         notifyConnection:
           typeof body.notifyConnection === 'boolean' ? body.notifyConnection : undefined,
+        commandPermissions:
+          body.commandPermissions && typeof body.commandPermissions === 'object'
+            ? body.commandPermissions
+            : undefined,
         aiBaseUrl: typeof body.aiBaseUrl === 'string' ? body.aiBaseUrl : undefined,
         aiModel: typeof body.aiModel === 'string' ? body.aiModel : undefined,
         aiApiKey: typeof body.aiApiKey === 'string' ? body.aiApiKey : undefined,
