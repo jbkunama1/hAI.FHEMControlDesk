@@ -1,4 +1,10 @@
-import type {AiAssistantConfig, AppPreferences, CustomMediaStore, FhemConnectionConfig} from '../types/fhem';
+import type {
+  AiAssistantConfig,
+  AppPreferences,
+  CustomMediaStore,
+  DashboardWidgetVisibility,
+  FhemConnectionConfig,
+} from '../types/fhem';
 
 const KEYSTORE_DB = 'fhem_control_keystore_v1';
 const KEYSTORE_STORE = 'keys';
@@ -73,6 +79,15 @@ export const DEFAULT_FAVORITES: string[] = [
   'ZB_Plug_ServerRack',
 ];
 
+export const DEFAULT_DASHBOARD_WIDGETS: DashboardWidgetVisibility = {
+  showSystemOverview: true,
+  showServerHealth: true,
+  showScenes: false,
+  showRoomsOverview: true,
+  showFloorplan: true,
+  showFavorites: true,
+};
+
 export const DEFAULT_PREFERENCES: AppPreferences = {
   theme: 'dark',
   colorTheme: 'ocean',
@@ -83,7 +98,25 @@ export const DEFAULT_PREFERENCES: AppPreferences = {
   tileSizes: {},
   dashboardGrouping: 'grid',
   viewMode: 'auto',
+  dashboardWidgets: {...DEFAULT_DASHBOARD_WIDGETS},
 };
+
+export function mergePreferencesWithDefaults(partial?: Partial<AppPreferences> | null): AppPreferences {
+  if (!partial) {
+    return {
+      ...DEFAULT_PREFERENCES,
+      dashboardWidgets: {...DEFAULT_DASHBOARD_WIDGETS},
+    };
+  }
+  return {
+    ...DEFAULT_PREFERENCES,
+    ...partial,
+    dashboardWidgets: {
+      ...DEFAULT_DASHBOARD_WIDGETS,
+      ...(partial.dashboardWidgets || {}),
+    },
+  };
+}
 
 export const DEFAULT_CUSTOM_MEDIA: CustomMediaStore = {
   rooms: {},
@@ -291,7 +324,7 @@ export async function loadPreferences(): Promise<AppPreferences> {
     if (typeof indexedDB !== 'undefined') {
       const stored = await idbGet<Partial<AppPreferences>>(APPDATA_DB, APPDATA_STORE, PREFS_RECORD_KEY);
       if (stored) {
-        return {...DEFAULT_PREFERENCES, ...stored};
+        return mergePreferencesWithDefaults(stored);
       }
     }
   } catch {
@@ -301,12 +334,12 @@ export async function loadPreferences(): Promise<AppPreferences> {
   try {
     const raw = localStorage.getItem(PREFS_RECORD_KEY);
     if (raw) {
-      return {...DEFAULT_PREFERENCES, ...(JSON.parse(raw) as Partial<AppPreferences>)};
+      return mergePreferencesWithDefaults(JSON.parse(raw) as Partial<AppPreferences>);
     }
   } catch {
     // ignore
   }
-  return {...DEFAULT_PREFERENCES};
+  return mergePreferencesWithDefaults(null);
 }
 
 export async function saveSandboxSnapshot(snapshot: unknown): Promise<void> {

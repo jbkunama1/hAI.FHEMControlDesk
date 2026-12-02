@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs/promises';
-import path from 'node:path';
+import type {AppDatabase, DbUserRow} from './database.ts';
 
 export type UserRole = 'admin' | 'user';
 
@@ -13,46 +12,12 @@ export interface PublicUser {
   lastLoginAt: string | null;
 }
 
-interface StoredUserRecord {
-  id: string;
-  username: string;
-  usernameLower: string;
-  displayName: string;
-  role: UserRole;
-  passwordSalt: string;
-  passwordHash: string;
-  vaultSalt: string;
-  createdAt: string;
-  lastLoginAt: string | null;
-}
-
-interface UsersFilePayload {
-  version: 1;
-  users: StoredUserRecord[];
-}
-
 interface EncryptedSecretBlob {
   v: 1;
   alg: 'aes-256-gcm';
   iv: string;
   tag: string;
   ciphertext: string;
-}
-
-interface StoredProfileFile {
-  version: 1;
-  userId: string;
-  updatedAt: string;
-  fhemConfigPublic: Record<string, unknown>;
-  fhemSecretsEncrypted?: EncryptedSecretBlob | null;
-  aiConfigPublic?: Record<string, unknown> | null;
-  aiSecretsEncrypted?: EncryptedSecretBlob | null;
-  preferences?: Record<string, unknown> | null;
-  customMedia?: {
-    rooms: Record<string, string>;
-    devices: Record<string, string>;
-    floorplan?: string;
-  } | null;
 }
 
 export interface SyncedProfilePayload {
@@ -74,19 +39,6 @@ interface ActiveSession {
   vaultKey: Buffer;
   expiresAt: number;
   rememberMe: boolean;
-}
-
-interface StoredPersistentSession {
-  tokenHash: string;
-  userId: string;
-  role: UserRole;
-  wrappedVaultKey: EncryptedSecretBlob;
-  expiresAt: number;
-}
-
-interface SessionsFilePayload {
-  version: 1;
-  sessions: StoredPersistentSession[];
 }
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours (non-persistent browser session)
@@ -117,6 +69,15 @@ function scryptHash(secret: string, saltHex: string, keyLen = 64): Promise<Buffe
 
 function sha256Hex(value: string): string {
   return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
 }
 
 function encryptWithVaultKey(payload: Record<string, string>, vaultKey: Buffer): EncryptedSecretBlob {
@@ -220,43 +181,13 @@ function sanitizeMediaMap(raw: unknown): Record<string, string> {
 }
 
 export class UserProfileStore {
-  private readonly baseDir: string;
-  private readonly profilesDir: string;
-  private readonly usersFilePath: string;
-  private readonly sessionsFilePath: string;
+  private readonly db: AppDatabase;
   private readonly sessions = new Map<string, ActiveSession>();
   private readonly loginAttempts = new Map<string, {count: number; resetAt: number}>();
   private writeLock: Promise<void> = Promise.resolve();
 
-  constructor(dataDir: string) {
-    this.baseDir = path.resolve(dataDir);
-    this.profilesDir = path.resolve(this.baseDir, 'profiles');
-    this.usersFilePath = path.resolve(this.baseDir, 'users.json');
-    this.sessionsFilePath = path.resolve(this.baseDir, 'sessions.json');
-  }
-
-  private async ensureDirs(): Promise<void> {
-    await fs.mkdir(this.baseDir, {recursive: true, mode: 0o700});
-    await fs.mkdir(this.profilesDir, {recursive: true, mode: 0o700});
-  }
-
-  private resolveProfilePath(userId: string): string {
-    if (!UUID_RE.test(userId)) {
-      throw new Error('INVALID_USER_ID');
-    }
-    const candidate = path.resolve(this.profilesDir, `${userId}.json`);
-    if (!candidate.startsWith(this.profilesDir + path.sep)) {
-      throw new Error('INVALID_PROFILE_PATH');
-    }
-    return candidate;
-  }
-
-  private async atomicWriteJson(targetPath: string, data: unknown): Promise<void> {
-    await this.ensureDirs();
-    const tmpPath = `${targetPath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-    const serialized = JSON.stringify(data, null, 2);
-    await fs.writeFile(tmpPath, serialized, {encoding: 'utf8', mode: 0o600});
-    await fs.rename(tmpPath, targetPath);
+  constructor(db: AppDatabase) {
+    this.db = db;
   }
 
   private withLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -268,27 +199,7 @@ export class UserProfileStore {
     return prev.then(fn).finally(() => release());
   }
 
-  private async readUsersFile(): Promise<StoredUserRecord[]> {
-    try {
-      const raw = await fs.readFile(this.usersFilePath, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<UsersFilePayload>;
-      if (parsed && Array.isArray(parsed.users)) {
-        return parsed.users;
-      }
-      return [];
-    } catch (err: unknown) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT') return [];
-      throw err;
-    }
-  }
-
-  private async writeUsersFile(users: StoredUserRecord[]): Promise<void> {
-    const payload: UsersFilePayload = {version: 1, users};
-    await this.atomicWriteJson(this.usersFilePath, payload);
-  }
-
-  private toPublicUser(rec: StoredUserRecord): PublicUser {
+  private toPublicUser(rec: DbUserRow): PublicUser {
     return {
       id: rec.id,
       username: rec.username,
@@ -297,31 +208,6 @@ export class UserProfileStore {
       createdAt: rec.createdAt,
       lastLoginAt: rec.lastLoginAt,
     };
-  }
-
-  private async readSessionsFile(): Promise<StoredPersistentSession[]> {
-    try {
-      const raw = await fs.readFile(this.sessionsFilePath, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<SessionsFilePayload>;
-      if (parsed && Array.isArray(parsed.sessions)) {
-        const now = Date.now();
-        return parsed.sessions.filter(
-          (s) => s && typeof s.tokenHash === 'string' && typeof s.expiresAt === 'number' && s.expiresAt > now
-        );
-      }
-      return [];
-    } catch (err: unknown) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === 'ENOENT') return [];
-      throw err;
-    }
-  }
-
-  private async writeSessionsFile(sessions: StoredPersistentSession[]): Promise<void> {
-    const now = Date.now();
-    const active = sessions.filter((s) => s.expiresAt > now).slice(-200);
-    const payload: SessionsFilePayload = {version: 1, sessions: active};
-    await this.atomicWriteJson(this.sessionsFilePath, payload);
   }
 
   private pruneExpiredSessions(): void {
@@ -333,12 +219,12 @@ export class UserProfileStore {
     }
   }
 
-  private async createSession(
+  private createSession(
     userId: string,
     role: UserRole,
     vaultKey: Buffer,
     rememberMe = false
-  ): Promise<string> {
+  ): string {
     this.pruneExpiredSessions();
     const rawToken = crypto.randomBytes(32).toString('base64url');
     const tokenHash = sha256Hex(rawToken);
@@ -355,31 +241,25 @@ export class UserProfileStore {
     });
 
     if (rememberMe) {
-      const persisted = await this.readSessionsFile();
-      persisted.push({
+      this.db.upsertSession({
         tokenHash,
         userId,
         role,
-        wrappedVaultKey: wrapVaultKey(vaultKey, rawToken),
+        wrappedVaultKeyJson: JSON.stringify(wrapVaultKey(vaultKey, rawToken)),
         expiresAt,
       });
-      await this.writeSessionsFile(persisted);
     }
 
     return rawToken;
   }
 
-  private async revokeUserSessions(userId: string, keepTokenHash?: string): Promise<void> {
+  private revokeUserSessions(userId: string, keepTokenHash?: string): void {
     for (const [hash, session] of this.sessions.entries()) {
       if (session.userId === userId && hash !== keepTokenHash) {
         this.sessions.delete(hash);
       }
     }
-    const persisted = await this.readSessionsFile();
-    const remaining = persisted.filter((s) => s.userId !== userId || s.tokenHash === keepTokenHash);
-    if (remaining.length !== persisted.length) {
-      await this.writeSessionsFile(remaining);
-    }
+    this.db.deleteUserSessions(userId, keepTokenHash);
   }
 
   async getSessionFromToken(rawToken: string | null | undefined): Promise<{
@@ -391,13 +271,16 @@ export class UserProfileStore {
     let session = this.sessions.get(tokenHash);
 
     if (!session) {
-      // Attempt restore from persistent remember-me sessions (e.g. after server/container restart)
-      const persisted = await this.readSessionsFile();
-      const record = persisted.find((s) => s.tokenHash === tokenHash);
+      // Attempt restore from persistent remember-me sessions in SQLite (e.g. after server/container restart)
+      const record = this.db.getSessionByHash(tokenHash);
       if (!record || record.expiresAt <= Date.now()) {
+        if (record) {
+          this.db.deleteSessionByHash(tokenHash);
+        }
         return null;
       }
-      const unwrappedKey = unwrapVaultKey(record.wrappedVaultKey, rawToken);
+      const wrapped = safeJsonParse<EncryptedSecretBlob | null>(record.wrappedVaultKeyJson, null);
+      const unwrappedKey = unwrapVaultKey(wrapped, rawToken);
       if (!unwrappedKey) {
         return null;
       }
@@ -417,8 +300,7 @@ export class UserProfileStore {
       return null;
     }
 
-    const users = await this.readUsersFile();
-    const found = users.find((u) => u.id === session.userId);
+    const found = this.db.getUserById(session.userId);
     if (!found) {
       this.sessions.delete(tokenHash);
       return null;
@@ -436,11 +318,7 @@ export class UserProfileStore {
     const tokenHash = sha256Hex(rawToken);
     this.sessions.delete(tokenHash);
     await this.withLock(async () => {
-      const persisted = await this.readSessionsFile();
-      const remaining = persisted.filter((s) => s.tokenHash !== tokenHash);
-      if (remaining.length !== persisted.length) {
-        await this.writeSessionsFile(remaining);
-      }
+      this.db.deleteSessionByHash(tokenHash);
     });
   }
 
@@ -450,11 +328,11 @@ export class UserProfileStore {
     authenticated: boolean;
     user: PublicUser | null;
   }> {
-    const users = await this.readUsersFile();
+    const userCount = this.db.countUsers();
     const auth = await this.getSessionFromToken(rawToken);
     return {
-      initialized: users.length > 0,
-      userCount: users.length,
+      initialized: userCount > 0,
+      userCount,
       authenticated: Boolean(auth),
       user: auth ? auth.user : null,
     };
@@ -490,8 +368,7 @@ export class UserProfileStore {
     }
 
     return this.withLock(async () => {
-      const users = await this.readUsersFile();
-      if (users.length > 0) {
+      if (this.db.countUsers() > 0) {
         return {
           ok: false,
           status: 409,
@@ -506,7 +383,7 @@ export class UserProfileStore {
       const vaultKey = await scryptHash(params.password, vaultSalt, 32);
       const nowIso = new Date().toISOString();
 
-      const record: StoredUserRecord = {
+      const record: DbUserRow = {
         id: crypto.randomUUID(),
         username: cleanUser,
         usernameLower: cleanUser.toLowerCase(),
@@ -519,8 +396,8 @@ export class UserProfileStore {
         lastLoginAt: nowIso,
       };
 
-      await this.writeUsersFile([record]);
-      const token = await this.createSession(record.id, record.role, vaultKey, rememberMe);
+      this.db.insertUser(record);
+      const token = this.createSession(record.id, record.role, vaultKey, rememberMe);
       return {ok: true, token, user: this.toPublicUser(record), rememberMe};
     });
   }
@@ -553,8 +430,7 @@ export class UserProfileStore {
       };
     }
 
-    const users = await this.readUsersFile();
-    const found = users.find((u) => u.usernameLower === cleanUser.toLowerCase());
+    const found = this.db.getUserByUsernameLower(cleanUser.toLowerCase());
 
     if (!found) {
       // Perform dummy scrypt work to reduce timing distinction for nonexistent users
@@ -587,17 +463,11 @@ export class UserProfileStore {
 
     const rememberMe = Boolean(params.rememberMe);
     const {updatedUser, token} = await this.withLock(async () => {
-      const currentUsers = await this.readUsersFile();
-      const target = currentUsers.find((u) => u.id === found.id);
-      let pub: PublicUser;
-      if (target) {
-        target.lastLoginAt = new Date().toISOString();
-        await this.writeUsersFile(currentUsers);
-        pub = this.toPublicUser(target);
-      } else {
-        pub = this.toPublicUser(found);
-      }
-      const nextToken = await this.createSession(found.id, pub.role, vaultKey, rememberMe);
+      const lastLoginAt = new Date().toISOString();
+      this.db.updateUserLastLogin(found.id, lastLoginAt);
+      const latest = this.db.getUserById(found.id) || {...found, lastLoginAt};
+      const pub = this.toPublicUser(latest);
+      const nextToken = this.createSession(found.id, pub.role, vaultKey, rememberMe);
       return {updatedUser: pub, token: nextToken};
     });
 
@@ -629,8 +499,7 @@ export class UserProfileStore {
     }
 
     return this.withLock(async () => {
-      const users = await this.readUsersFile();
-      const user = users.find((u) => u.id === session.userId);
+      const user = this.db.getUserById(session.userId);
       if (!user) {
         return {ok: false, status: 404, errorCode: 'NOT_FOUND', message: 'Benutzer nicht gefunden.'};
       }
@@ -652,36 +521,46 @@ export class UserProfileStore {
       const newPasswordHash = (await scryptHash(newPassword, newPasswordSalt, 64)).toString('hex');
       const newVaultKey = await scryptHash(newPassword, newVaultSalt, 32);
 
-      // Re-encrypt stored profile secrets with the new vault key so nothing is lost
-      const profilePath = this.resolveProfilePath(user.id);
-      try {
-        const raw = await fs.readFile(profilePath, 'utf8');
-        const stored = JSON.parse(raw) as StoredProfileFile;
-        if (stored.fhemSecretsEncrypted) {
-          const plainFhem = decryptWithVaultKey(stored.fhemSecretsEncrypted, oldVaultKey);
-          stored.fhemSecretsEncrypted = Object.keys(plainFhem).length
-            ? encryptWithVaultKey(plainFhem, newVaultKey)
+      // Re-encrypt stored profile secrets in SQLite with the new vault key so nothing is lost
+      const storedProfile = this.db.getProfileByUserId(user.id);
+      if (storedProfile) {
+        let nextFhemEnc = storedProfile.fhemSecretsEncryptedJson;
+        if (storedProfile.fhemSecretsEncryptedJson) {
+          const oldBlob = safeJsonParse<EncryptedSecretBlob | null>(
+            storedProfile.fhemSecretsEncryptedJson,
+            null
+          );
+          const plainFhem = decryptWithVaultKey(oldBlob, oldVaultKey);
+          nextFhemEnc = Object.keys(plainFhem).length
+            ? JSON.stringify(encryptWithVaultKey(plainFhem, newVaultKey))
             : null;
         }
-        if (stored.aiSecretsEncrypted) {
-          const plainAi = decryptWithVaultKey(stored.aiSecretsEncrypted, oldVaultKey);
-          stored.aiSecretsEncrypted = Object.keys(plainAi).length
-            ? encryptWithVaultKey(plainAi, newVaultKey)
+        let nextAiEnc = storedProfile.aiSecretsEncryptedJson;
+        if (storedProfile.aiSecretsEncryptedJson) {
+          const oldBlob = safeJsonParse<EncryptedSecretBlob | null>(
+            storedProfile.aiSecretsEncryptedJson,
+            null
+          );
+          const plainAi = decryptWithVaultKey(oldBlob, oldVaultKey);
+          nextAiEnc = Object.keys(plainAi).length
+            ? JSON.stringify(encryptWithVaultKey(plainAi, newVaultKey))
             : null;
         }
-        stored.updatedAt = new Date().toISOString();
-        await this.atomicWriteJson(profilePath, stored);
-      } catch (err: unknown) {
-        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+        this.db.upsertProfile({
+          ...storedProfile,
+          updatedAt: new Date().toISOString(),
+          fhemSecretsEncryptedJson: nextFhemEnc,
+          aiSecretsEncryptedJson: nextAiEnc,
+        });
       }
 
-      user.passwordSalt = newPasswordSalt;
-      user.passwordHash = newPasswordHash;
-      user.vaultSalt = newVaultSalt;
-      await this.writeUsersFile(users);
+      this.db.updateUserRecord(user.id, {
+        passwordSalt: newPasswordSalt,
+        passwordHash: newPasswordHash,
+        vaultSalt: newVaultSalt,
+      });
 
-      // Update active session vault key and revoke all other sessions (RAM & disk)
-      // If current session was persistent, re-wrap the new vaultKey with current rawToken if supplied
+      // Update active session vault key and revoke all other sessions (RAM & SQLite)
       const rawCurrent = typeof currentRawToken === 'string' && currentRawToken ? currentRawToken : null;
       for (const [hash, s] of this.sessions.entries()) {
         if (s.userId === user.id) {
@@ -692,20 +571,18 @@ export class UserProfileStore {
           }
         }
       }
-      const persisted = await this.readSessionsFile();
-      const updatedPersisted: StoredPersistentSession[] = [];
-      for (const ps of persisted) {
-        if (ps.userId !== user.id) {
-          updatedPersisted.push(ps);
-        } else if (ps.tokenHash === session.tokenHash && rawCurrent) {
-          updatedPersisted.push({
-            ...ps,
-            wrappedVaultKey: wrapVaultKey(newVaultKey, rawCurrent),
-          });
+
+      if (rawCurrent) {
+        this.db.deleteUserSessions(user.id, session.tokenHash);
+        const existingPersisted = this.db.getSessionByHash(session.tokenHash);
+        if (existingPersisted) {
+          this.db.updateSessionWrappedVaultKey(
+            session.tokenHash,
+            JSON.stringify(wrapVaultKey(newVaultKey, rawCurrent))
+          );
         }
-      }
-      if (persisted.length > 0 || updatedPersisted.length > 0) {
-        await this.writeSessionsFile(updatedPersisted);
+      } else {
+        this.db.deleteUserSessions(user.id);
       }
 
       return {ok: true};
@@ -713,44 +590,49 @@ export class UserProfileStore {
   }
 
   async getProfile(session: ActiveSession): Promise<{hasProfile: boolean; profile: SyncedProfilePayload | null}> {
-    const profilePath = this.resolveProfilePath(session.userId);
-    try {
-      const raw = await fs.readFile(profilePath, 'utf8');
-      const stored = JSON.parse(raw) as StoredProfileFile;
-
-      const fhemSecrets = decryptWithVaultKey(stored.fhemSecretsEncrypted, session.vaultKey);
-      const aiSecrets = decryptWithVaultKey(stored.aiSecretsEncrypted, session.vaultKey);
-
-      const mergedConfig = stored.fhemConfigPublic
-        ? {...stored.fhemConfigPublic, ...fhemSecrets}
-        : undefined;
-      const mergedAi = stored.aiConfigPublic
-        ? {...stored.aiConfigPublic, ...aiSecrets}
-        : undefined;
-
-      return {
-        hasProfile: true,
-        profile: {
-          config: mergedConfig,
-          aiConfig: mergedAi,
-          preferences: stored.preferences || undefined,
-          customMedia: stored.customMedia || undefined,
-          updatedAt: stored.updatedAt,
-        },
-      };
-    } catch (err: unknown) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-        return {hasProfile: false, profile: null};
-      }
-      throw err;
+    if (!UUID_RE.test(session.userId)) {
+      return {hasProfile: false, profile: null};
     }
+    const stored = this.db.getProfileByUserId(session.userId);
+    if (!stored) {
+      return {hasProfile: false, profile: null};
+    }
+
+    const fhemEnc = safeJsonParse<EncryptedSecretBlob | null>(stored.fhemSecretsEncryptedJson, null);
+    const aiEnc = safeJsonParse<EncryptedSecretBlob | null>(stored.aiSecretsEncryptedJson, null);
+    const fhemSecrets = decryptWithVaultKey(fhemEnc, session.vaultKey);
+    const aiSecrets = decryptWithVaultKey(aiEnc, session.vaultKey);
+
+    const fhemPublic = safeJsonParse<Record<string, unknown>>(stored.fhemConfigPublicJson, {});
+    const aiPublic = safeJsonParse<Record<string, unknown> | null>(stored.aiConfigPublicJson, null);
+    const preferences = safeJsonParse<Record<string, unknown> | null>(stored.preferencesJson, null);
+    const customMedia = safeJsonParse<SyncedProfilePayload['customMedia'] | null>(
+      stored.customMediaJson,
+      null
+    );
+
+    const mergedConfig = fhemPublic ? {...fhemPublic, ...fhemSecrets} : undefined;
+    const mergedAi = aiPublic ? {...aiPublic, ...aiSecrets} : undefined;
+
+    return {
+      hasProfile: true,
+      profile: {
+        config: mergedConfig,
+        aiConfig: mergedAi,
+        preferences: preferences || undefined,
+        customMedia: customMedia || undefined,
+        updatedAt: stored.updatedAt,
+      },
+    };
   }
 
   async saveProfile(
     session: ActiveSession,
     incoming: SyncedProfilePayload
   ): Promise<{updatedAt: string}> {
-    const profilePath = this.resolveProfilePath(session.userId);
+    if (!UUID_RE.test(session.userId)) {
+      throw new Error('INVALID_USER_ID');
+    }
     const updatedAt = new Date().toISOString();
 
     const fhemPublic: Record<string, unknown> = {};
@@ -799,32 +681,31 @@ export class UserProfileStore {
         }
       : null;
 
-    const stored: StoredProfileFile = {
-      version: 1,
+    const preferences =
+      incoming.preferences && typeof incoming.preferences === 'object' && !Array.isArray(incoming.preferences)
+        ? incoming.preferences
+        : null;
+
+    this.db.upsertProfile({
       userId: session.userId,
       updatedAt,
-      fhemConfigPublic: fhemPublic,
-      fhemSecretsEncrypted: Object.keys(fhemSecrets).length
-        ? encryptWithVaultKey(fhemSecrets, session.vaultKey)
+      fhemConfigPublicJson: JSON.stringify(fhemPublic),
+      fhemSecretsEncryptedJson: Object.keys(fhemSecrets).length
+        ? JSON.stringify(encryptWithVaultKey(fhemSecrets, session.vaultKey))
         : null,
-      aiConfigPublic: Object.keys(aiPublic).length ? aiPublic : null,
-      aiSecretsEncrypted: Object.keys(aiSecrets).length
-        ? encryptWithVaultKey(aiSecrets, session.vaultKey)
+      aiConfigPublicJson: Object.keys(aiPublic).length ? JSON.stringify(aiPublic) : null,
+      aiSecretsEncryptedJson: Object.keys(aiSecrets).length
+        ? JSON.stringify(encryptWithVaultKey(aiSecrets, session.vaultKey))
         : null,
-      preferences:
-        incoming.preferences && typeof incoming.preferences === 'object' && !Array.isArray(incoming.preferences)
-          ? incoming.preferences
-          : null,
-      customMedia: cleanMedia,
-    };
+      preferencesJson: preferences ? JSON.stringify(preferences) : null,
+      customMediaJson: cleanMedia ? JSON.stringify(cleanMedia) : null,
+    });
 
-    await this.atomicWriteJson(profilePath, stored);
     return {updatedAt};
   }
 
   async listUsers(): Promise<PublicUser[]> {
-    const users = await this.readUsersFile();
-    return users.map((u) => this.toPublicUser(u));
+    return this.db.listUsers().map((u) => this.toPublicUser(u));
   }
 
   async createUser(params: {
@@ -842,8 +723,7 @@ export class UserProfileStore {
     }
 
     return this.withLock(async () => {
-      const users = await this.readUsersFile();
-      if (users.length >= 50) {
+      if (this.db.countUsers() >= 50) {
         return {
           ok: false,
           status: 400,
@@ -851,7 +731,7 @@ export class UserProfileStore {
           message: 'Maximale Anzahl von 50 Benutzerprofilen erreicht.',
         };
       }
-      if (users.some((u) => u.usernameLower === cleanUser.toLowerCase())) {
+      if (this.db.getUserByUsernameLower(cleanUser.toLowerCase())) {
         return {
           ok: false,
           status: 409,
@@ -864,7 +744,7 @@ export class UserProfileStore {
       const vaultSalt = crypto.randomBytes(16).toString('hex');
       const passwordHash = (await scryptHash(params.password, passwordSalt, 64)).toString('hex');
 
-      const record: StoredUserRecord = {
+      const record: DbUserRow = {
         id: crypto.randomUUID(),
         username: cleanUser,
         usernameLower: cleanUser.toLowerCase(),
@@ -877,8 +757,7 @@ export class UserProfileStore {
         lastLoginAt: null,
       };
 
-      users.push(record);
-      await this.writeUsersFile(users);
+      this.db.insertUser(record);
       return {ok: true, user: this.toPublicUser(record)};
     });
   }
@@ -892,16 +771,22 @@ export class UserProfileStore {
     }
 
     return this.withLock(async () => {
-      const users = await this.readUsersFile();
-      const user = users.find((u) => u.id === targetUserId);
+      const user = this.db.getUserById(targetUserId);
       if (!user) {
         return {ok: false, status: 404, errorCode: 'NOT_FOUND', message: 'Benutzer nicht gefunden.'};
       }
 
+      const updates: {
+        displayName?: string;
+        role?: UserRole;
+        passwordSalt?: string;
+        passwordHash?: string;
+        vaultSalt?: string;
+      } = {};
+
       if (patch.role && patch.role !== user.role) {
         if (user.role === 'admin' && patch.role === 'user') {
-          const adminCount = users.filter((u) => u.role === 'admin').length;
-          if (adminCount <= 1) {
+          if (this.db.countAdmins() <= 1) {
             return {
               ok: false,
               status: 400,
@@ -910,13 +795,13 @@ export class UserProfileStore {
             };
           }
         }
-        user.role = patch.role === 'admin' ? 'admin' : 'user';
+        updates.role = patch.role === 'admin' ? 'admin' : 'user';
       }
 
       if (typeof patch.displayName === 'string') {
         const cleanDisplay = patch.displayName.trim();
         if (cleanDisplay.length > 0 && cleanDisplay.length <= 60) {
-          user.displayName = cleanDisplay;
+          updates.displayName = cleanDisplay;
         }
       }
 
@@ -929,27 +814,21 @@ export class UserProfileStore {
             message: 'Neues Passwort muss zwischen 8 und 128 Zeichen lang sein.',
           };
         }
-        user.passwordSalt = crypto.randomBytes(16).toString('hex');
-        user.vaultSalt = crypto.randomBytes(16).toString('hex');
-        user.passwordHash = (await scryptHash(patch.newPassword, user.passwordSalt, 64)).toString('hex');
+        const passwordSalt = crypto.randomBytes(16).toString('hex');
+        const vaultSalt = crypto.randomBytes(16).toString('hex');
+        const passwordHash = (await scryptHash(patch.newPassword, passwordSalt, 64)).toString('hex');
+        updates.passwordSalt = passwordSalt;
+        updates.vaultSalt = vaultSalt;
+        updates.passwordHash = passwordHash;
 
         // Clear undecryptable encrypted secrets after admin password reset while keeping public preferences intact
-        const profilePath = this.resolveProfilePath(user.id);
-        try {
-          const raw = await fs.readFile(profilePath, 'utf8');
-          const stored = JSON.parse(raw) as StoredProfileFile;
-          stored.fhemSecretsEncrypted = null;
-          stored.aiSecretsEncrypted = null;
-          stored.updatedAt = new Date().toISOString();
-          await this.atomicWriteJson(profilePath, stored);
-        } catch (err: unknown) {
-          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-        }
-        await this.revokeUserSessions(user.id);
+        this.db.clearProfileSecrets(user.id, new Date().toISOString());
+        this.revokeUserSessions(user.id);
       }
 
-      await this.writeUsersFile(users);
-      return {ok: true, user: this.toPublicUser(user)};
+      this.db.updateUserRecord(user.id, updates);
+      const updated = this.db.getUserById(user.id) || user;
+      return {ok: true, user: this.toPublicUser(updated)};
     });
   }
 
@@ -961,31 +840,22 @@ export class UserProfileStore {
     }
 
     return this.withLock(async () => {
-      const users = await this.readUsersFile();
-      const idx = users.findIndex((u) => u.id === targetUserId);
-      if (idx === -1) {
+      const target = this.db.getUserById(targetUserId);
+      if (!target) {
         return {ok: false, status: 404, errorCode: 'NOT_FOUND', message: 'Benutzer nicht gefunden.'};
       }
 
-      const target = users[idx];
-      if (target.role === 'admin') {
-        const adminCount = users.filter((u) => u.role === 'admin').length;
-        if (adminCount <= 1) {
-          return {
-            ok: false,
-            status: 400,
-            errorCode: 'LAST_ADMIN',
-            message: 'Der letzte Administrator kann nicht gelöscht werden.',
-          };
-        }
+      if (target.role === 'admin' && this.db.countAdmins() <= 1) {
+        return {
+          ok: false,
+          status: 400,
+          errorCode: 'LAST_ADMIN',
+          message: 'Der letzte Administrator kann nicht gelöscht werden.',
+        };
       }
 
-      users.splice(idx, 1);
-      await this.writeUsersFile(users);
-      await this.revokeUserSessions(targetUserId);
-
-      const profilePath = this.resolveProfilePath(targetUserId);
-      await fs.unlink(profilePath).catch(() => undefined);
+      this.revokeUserSessions(targetUserId);
+      this.db.deleteUserById(targetUserId);
       return {ok: true};
     });
   }

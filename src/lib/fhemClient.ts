@@ -123,6 +123,8 @@ export function normalizeFhemDevice(raw: FhemRawDevice): FhemDevice {
   const type = internals.TYPE || 'dummy';
   const def = internals.DEF || '';
   const possibleSets = raw.PossibleSets || '';
+  const possibleGets = raw.PossibleGets || '';
+  const possibleAttrs = raw.PossibleAttrs || '';
   const appOptions = parseAppOptions(attrs.appOptions);
 
   const roomRaw = attrs.room || 'Unsortiert';
@@ -336,6 +338,8 @@ export function normalizeFhemDevice(raw: FhemRawDevice): FhemDevice {
     attributes: attrs,
     internals,
     possibleSets,
+    possibleGets,
+    possibleAttrs,
   };
 }
 
@@ -1316,9 +1320,11 @@ class LocalFhemEngine {
       return {ok: true, data: JSON.stringify(payload), latencyMs: latency, statusCode: 200, requestUrlPreview: preview};
     }
 
-    // list [spec]
+    // list [-r] [spec]
     if (trimmed === 'list' || trimmed.startsWith('list ')) {
-      const arg = trimmed.slice(4).trim();
+      const rawArg = trimmed.slice(4).trim();
+      const isRawDef = rawArg.startsWith('-r ');
+      const arg = isRawDef ? rawArg.slice(3).trim() : rawArg;
       if (!arg) {
         const lines = state.devices.map((d) => `${d.Name.padEnd(34)} (${d.Internals.TYPE}) -> ${d.Readings.state?.Value ?? d.Internals.STATE}`);
         return {ok: true, data: lines.join('\n'), latencyMs: latency, statusCode: 200, requestUrlPreview: preview};
@@ -1326,6 +1332,18 @@ class LocalFhemEngine {
       const dev = state.devices.find((d) => d.Name.toLowerCase() === arg.toLowerCase());
       if (!dev) {
         return {ok: true, data: `No device named ${arg} found`, latencyMs: latency, statusCode: 200, requestUrlPreview: preview};
+      }
+      if (isRawDef) {
+        const rawLines: string[] = [
+          `defmod ${dev.Name} ${dev.Internals.TYPE}${dev.Internals.DEF ? ` ${dev.Internals.DEF}` : ''}`,
+          ...Object.entries(dev.Attributes)
+            .sort(([a], [b]) => a.localeCompare(b, 'en'))
+            .map(([k, v]) => `attr ${dev.Name} ${k} ${v}`),
+          '',
+          `setstate ${dev.Name} ${dev.Readings.state?.Value ?? dev.Internals.STATE ?? ''}`,
+          ...Object.entries(dev.Readings).map(([k, r]) => `setstate ${dev.Name} ${r.Time} ${k} ${r.Value}`),
+        ];
+        return {ok: true, data: rawLines.join('\n'), latencyMs: latency, statusCode: 200, requestUrlPreview: preview};
       }
       const detail = [
         `Internals:`,
@@ -1578,9 +1596,9 @@ class LocalFhemEngine {
       return {ok: true, data: '', latencyMs: latency, statusCode: 200, requestUrlPreview: preview};
     }
 
-    // attr <device> <attrName> <attrValue>
+    // attr <device> <attrName> <attrValue> (supports multiline values like userReadings/eventMap)
     if (trimmed.startsWith('attr ')) {
-      const match = trimmed.match(/^attr\s+(\S+)\s+(\S+)\s+(.+)$/);
+      const match = trimmed.match(/^attr\s+(\S+)\s+(\S+)\s+([\s\S]+)$/);
       if (!match) {
         return {ok: false, data: '', latencyMs: latency, errorCode: 'SYNTAX_ERROR', errorMessage: 'Syntax: attr <device> <attribute> <value>', requestUrlPreview: preview};
       }
@@ -1616,6 +1634,156 @@ class LocalFhemEngine {
       delete dev.Attributes[attrName];
       state.unsavedChanges = true;
       this.pushEvent(state, 'global', 'Global', `DELETEATTR ${devName} ${attrName}`, 'info');
+      await saveSandboxSnapshot(state);
+      return {ok: true, data: '', latencyMs: latency, statusCode: 200, requestUrlPreview: preview};
+    }
+
+    // modify <device> <newDef> (supports multiline DEF)
+    if (trimmed.startsWith('modify ')) {
+      const match = trimmed.match(/^modify\s+(\S+)(?:\s+([\s\S]+))?$/);
+      if (!match) {
+        return {ok: false, data: '', latencyMs: latency, errorCode: 'SYNTAX_ERROR', errorMessage: 'Syntax: modify <device> <DEF>', requestUrlPreview: preview};
+      }
+      const [, devName, newDef = ''] = match;
+      const dev = state.devices.find((d) => d.Name === devName);
+      if (!dev) {
+        return {ok: false, data: '', latencyMs: latency, errorCode: 'DEVICE_NOT_FOUND', errorMessage: `Gerät „${devName}“ nicht gefunden.`, requestUrlPreview: preview};
+      }
+      dev.Internals.DEF = newDef.trim();
+      state.unsavedChanges = true;
+      this.pushEvent(state, 'global', 'Global', `MODIFIED ${devName}`, 'info');
+      this.pushLog(state, 3, 'FHEM', `Definition geändert: modify ${devName} ${newDef.trim()}`);
+      await saveSandboxSnapshot(state);
+      return {ok: true, data: '', latencyMs: latency, statusCode: 200, requestUrlPreview: preview};
+    }
+
+    // defmod <name> <TYPE> [newDef]
+    if (trimmed.startsWith('defmod ')) {
+      const match = trimmed.match(/^defmod\s+([A-Za-z0-9_.-]+)\s+([A-Za-z0-9_]+)(?:\s+([\s\S]*))?$/);
+      if (!match) {
+        return {ok: false, data: '', latencyMs: latency, errorCode: 'SYNTAX_ERROR', errorMessage: 'Syntax: defmod <Name> <TYPE> [Definition]', requestUrlPreview: preview};
+      }
+      const [, devName, devType, newDef = ''] = match;
+      const existing = state.devices.find((d) => d.Name === devName);
+      if (existing) {
+        existing.Internals.TYPE = devType;
+        existing.Internals.DEF = newDef.trim();
+        state.unsavedChanges = true;
+        this.pushEvent(state, 'global', 'Global', `MODIFIED ${devName}`, 'info');
+        this.pushLog(state, 3, 'FHEM', `defmod ausgeführt: defmod ${devName} ${devType} ${newDef.trim()}`);
+        await saveSandboxSnapshot(state);
+        return {ok: true, data: '', latencyMs: latency, statusCode: 200, requestUrlPreview: preview};
+      }
+      // If not existing, delegate to define
+      return this.execute(`define ${devName} ${devType}${newDef.trim() ? ` ${newDef.trim()}` : ''}`, config);
+    }
+
+    // rename <oldName> <newName>
+    if (trimmed.startsWith('rename ')) {
+      const match = trimmed.match(/^rename\s+(\S+)\s+([A-Za-z0-9_.-]+)$/);
+      if (!match) {
+        return {ok: false, data: '', latencyMs: latency, errorCode: 'SYNTAX_ERROR', errorMessage: 'Syntax: rename <alterName> <neuerName> (ohne Leerzeichen)', requestUrlPreview: preview};
+      }
+      const [, oldName, newName] = match;
+      const dev = state.devices.find((d) => d.Name === oldName);
+      if (!dev) {
+        return {ok: false, data: '', latencyMs: latency, errorCode: 'DEVICE_NOT_FOUND', errorMessage: `Gerät „${oldName}“ nicht gefunden.`, requestUrlPreview: preview};
+      }
+      if (state.devices.some((d) => d.Name.toLowerCase() === newName.toLowerCase())) {
+        return {ok: false, data: '', latencyMs: latency, errorCode: 'ALREADY_EXISTS', errorMessage: `Ein Gerät mit dem Namen „${newName}“ existiert bereits.`, requestUrlPreview: preview};
+      }
+      dev.Name = newName;
+      dev.Internals.NAME = newName;
+      state.unsavedChanges = true;
+      this.pushEvent(state, 'global', 'Global', `RENAMED ${oldName} ${newName}`, 'info');
+      this.pushLog(state, 3, 'FHEM', `Gerät umbenannt: rename ${oldName} ${newName}`);
+      await saveSandboxSnapshot(state);
+      return {ok: true, data: '', latencyMs: latency, statusCode: 200, requestUrlPreview: preview};
+    }
+
+    // copy <oldName> <newName>
+    if (trimmed.startsWith('copy ')) {
+      const match = trimmed.match(/^copy\s+(\S+)\s+([A-Za-z0-9_.-]+)$/);
+      if (!match) {
+        return {ok: false, data: '', latencyMs: latency, errorCode: 'SYNTAX_ERROR', errorMessage: 'Syntax: copy <Quellgerät> <Zielname>', requestUrlPreview: preview};
+      }
+      const [, oldName, newName] = match;
+      const src = state.devices.find((d) => d.Name === oldName);
+      if (!src) {
+        return {ok: false, data: '', latencyMs: latency, errorCode: 'DEVICE_NOT_FOUND', errorMessage: `Gerät „${oldName}“ nicht gefunden.`, requestUrlPreview: preview};
+      }
+      if (state.devices.some((d) => d.Name.toLowerCase() === newName.toLowerCase())) {
+        return {ok: false, data: '', latencyMs: latency, errorCode: 'ALREADY_EXISTS', errorMessage: `Ein Gerät mit dem Namen „${newName}“ existiert bereits.`, requestUrlPreview: preview};
+      }
+      const clone: FhemRawDevice = JSON.parse(JSON.stringify(src)) as FhemRawDevice;
+      clone.Name = newName;
+      clone.Internals.NAME = newName;
+      clone.Internals.NR = String(state.devices.length + 50);
+      if (clone.Attributes.alias === oldName) {
+        clone.Attributes.alias = newName;
+      }
+      state.devices.unshift(clone);
+      state.unsavedChanges = true;
+      this.pushEvent(state, 'global', 'Global', `COPIED ${oldName} ${newName}`, 'info');
+      this.pushLog(state, 3, 'FHEM', `Gerät kopiert: copy ${oldName} ${newName}`);
+      await saveSandboxSnapshot(state);
+      return {ok: true, data: '', latencyMs: latency, statusCode: 200, requestUrlPreview: preview};
+    }
+
+    // setreading <device> <reading> <value>
+    if (trimmed.startsWith('setreading ')) {
+      const match = trimmed.match(/^setreading\s+(\S+)\s+(\S+)\s+([\s\S]+)$/);
+      if (!match) {
+        return {ok: false, data: '', latencyMs: latency, errorCode: 'SYNTAX_ERROR', errorMessage: 'Syntax: setreading <device> <reading> <value>', requestUrlPreview: preview};
+      }
+      const [, devName, readingKey, readingVal] = match;
+      const dev = state.devices.find((d) => d.Name === devName);
+      if (!dev) {
+        return {ok: false, data: '', latencyMs: latency, errorCode: 'DEVICE_NOT_FOUND', errorMessage: `Gerät „${devName}“ nicht gefunden.`, requestUrlPreview: preview};
+      }
+      const ts = this.nowStr();
+      dev.Readings[readingKey] = {Value: readingVal.trim(), Time: ts};
+      if (readingKey === 'state') {
+        dev.Internals.STATE = readingVal.trim();
+      }
+      this.pushEvent(state, dev.Name, dev.Internals.TYPE, `${readingKey}: ${readingVal.trim()}`, 'info');
+      this.emitLive(dev.Name, readingKey, readingVal.trim(), ts);
+      await saveSandboxSnapshot(state);
+      return {ok: true, data: '', latencyMs: latency, statusCode: 200, requestUrlPreview: preview};
+    }
+
+    // deletereading <device> <reading>
+    if (trimmed.startsWith('deletereading ')) {
+      const match = trimmed.match(/^deletereading\s+(\S+)\s+(\S+)$/);
+      if (!match) {
+        return {ok: false, data: '', latencyMs: latency, errorCode: 'SYNTAX_ERROR', errorMessage: 'Syntax: deletereading <device> <reading>', requestUrlPreview: preview};
+      }
+      const [, devName, readingKey] = match;
+      const dev = state.devices.find((d) => d.Name === devName);
+      if (!dev) {
+        return {ok: false, data: '', latencyMs: latency, errorCode: 'DEVICE_NOT_FOUND', errorMessage: `Gerät „${devName}“ nicht gefunden.`, requestUrlPreview: preview};
+      }
+      delete dev.Readings[readingKey];
+      this.pushEvent(state, 'global', 'Global', `DELETEREADING ${devName} ${readingKey}`, 'info');
+      await saveSandboxSnapshot(state);
+      return {ok: true, data: '', latencyMs: latency, statusCode: 200, requestUrlPreview: preview};
+    }
+
+    // setstate <device> <value>
+    if (trimmed.startsWith('setstate ')) {
+      const match = trimmed.match(/^setstate\s+(\S+)\s+([\s\S]+)$/);
+      if (!match) {
+        return {ok: false, data: '', latencyMs: latency, errorCode: 'SYNTAX_ERROR', errorMessage: 'Syntax: setstate <device> <value>', requestUrlPreview: preview};
+      }
+      const [, devName, stateVal] = match;
+      const dev = state.devices.find((d) => d.Name === devName);
+      if (!dev) {
+        return {ok: false, data: '', latencyMs: latency, errorCode: 'DEVICE_NOT_FOUND', errorMessage: `Gerät „${devName}“ nicht gefunden.`, requestUrlPreview: preview};
+      }
+      const ts = this.nowStr();
+      dev.Internals.STATE = stateVal.trim();
+      dev.Readings.state = {Value: stateVal.trim(), Time: ts};
+      this.emitLive(dev.Name, 'state', stateVal.trim(), ts);
       await saveSandboxSnapshot(state);
       return {ok: true, data: '', latencyMs: latency, statusCode: 200, requestUrlPreview: preview};
     }

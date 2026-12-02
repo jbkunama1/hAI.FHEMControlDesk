@@ -19,6 +19,7 @@ const TAB_TITLES: Record<ActiveTab, string> = {
   dashboard: 'Dashboard',
   rooms: 'Räume',
   devices: 'Geräte',
+  diagnostics: 'Fehlerbehandlung',
   calendar: 'Kalender',
   charts: 'Diagramme',
   assistant: 'KI-Assistent',
@@ -58,9 +59,9 @@ export const MobileHeader: React.FC<MobileHeaderProps> = ({
           className="flex min-w-0 flex-1 items-center gap-2.5 rounded-xl py-1 pr-2 text-left transition-colors active:bg-slate-100 dark:active:bg-white/[0.06]"
         >
           <img
-            src="/icon.svg"
+            src="/logo.png"
             alt="FHEM Control Desk"
-            className="h-8 w-8 rounded-xl shrink-0"
+            className="h-8 w-8 rounded-xl object-cover shrink-0 shadow-xs"
             referrerPolicy="no-referrer"
           />
           <div className="min-w-0 flex-1">

@@ -2,9 +2,10 @@ import React, {useEffect, useMemo, useState} from 'react';
 import {ChevronDown, ChevronRight, Plus, Search, X} from 'lucide-react';
 import type {CustomMediaStore, DeviceCategory, FhemDevice} from '../types/fhem';
 import {resolveDeviceImage} from '../lib/roomVisuals';
+import {hasAnyExplicitFhemGroups, resolveDeviceGroups} from '../lib/deviceGroups';
 import {DeviceControlCard} from './DeviceControlCard';
 
-type GroupBy = 'room' | 'type';
+export type DevicesGroupBy = 'room' | 'group' | 'type';
 type FilterMode = 'all' | 'active' | 'zigbee' | 'error' | 'favorites';
 
 interface DevicesViewProps {
@@ -14,8 +15,11 @@ interface DevicesViewProps {
   showVisuals: boolean;
   customMedia: CustomMediaStore;
   initialRoomFilter?: string | null;
+  initialGroupFilter?: string | null;
+  initialGroupBy?: DevicesGroupBy;
   initialFilterMode?: FilterMode;
   onClearInitialFilters: () => void;
+  onActiveGroupChange?: (group: string | null) => void;
   onOpenDetail: (device: FhemDevice) => void;
   onCommand: (cmd: string) => void;
   onToggleFavorite: (deviceName: string) => void;
@@ -51,21 +55,36 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   showVisuals,
   customMedia,
   initialRoomFilter,
+  initialGroupFilter,
+  initialGroupBy,
   initialFilterMode,
   onClearInitialFilters,
+  onActiveGroupChange,
   onOpenDetail,
   onCommand,
   onToggleFavorite,
   onOpenDefineModal,
 }) => {
-  const [groupBy, setGroupBy] = useState<GroupBy>('room');
+  const [groupBy, setGroupBy] = useState<DevicesGroupBy>(initialGroupBy || 'group');
   const [filterMode, setFilterMode] = useState<FilterMode>(initialFilterMode || 'all');
-  const [selectedGroup, setSelectedGroup] = useState<string>(initialRoomFilter || 'ALL');
+  const [selectedGroup, setSelectedGroup] = useState<string>(
+    initialGroupFilter || initialRoomFilter || 'ALL'
+  );
   const [search, setSearch] = useState('');
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
-    if (initialRoomFilter) {
+    if (initialGroupFilter) {
+      setGroupBy('group');
+      setSelectedGroup(initialGroupFilter);
+      setFilterMode('all');
+      onClearInitialFilters();
+    } else if (initialGroupBy) {
+      setGroupBy(initialGroupBy);
+      setSelectedGroup('ALL');
+      setFilterMode('all');
+      onClearInitialFilters();
+    } else if (initialRoomFilter) {
       setGroupBy('room');
       setSelectedGroup(initialRoomFilter);
       setFilterMode('all');
@@ -75,8 +94,9 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
       setSelectedGroup('ALL');
       onClearInitialFilters();
     }
-  }, [initialRoomFilter, initialFilterMode, onClearInitialFilters]);
+  }, [initialRoomFilter, initialGroupFilter, initialGroupBy, initialFilterMode, onClearInitialFilters]);
 
+  const useExplicitFhemGroups = useMemo(() => hasAnyExplicitFhemGroups(devices), [devices]);
   const favoriteSet = useMemo(() => new Set(favorites), [favorites]);
 
   const filteredDevices = useMemo(() => {
@@ -92,6 +112,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
           d.alias.toLowerCase().includes(q) ||
           d.name.toLowerCase().includes(q) ||
           d.primaryRoom.toLowerCase().includes(q) ||
+          (d.attributes?.group || '').toLowerCase().includes(q) ||
           d.type.toLowerCase().includes(q) ||
           d.state.toLowerCase().includes(q);
         if (!hit) return false;
@@ -103,21 +124,39 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   const grouped = useMemo(() => {
     const map = new Map<string, FhemDevice[]>();
     for (const d of filteredDevices) {
-      const key = groupBy === 'room' ? d.primaryRoom : CATEGORY_LABELS[d.category];
-      const bucket = map.get(key) || [];
-      bucket.push(d);
-      map.set(key, bucket);
+      if (groupBy === 'group') {
+        const keys = resolveDeviceGroups(d, useExplicitFhemGroups);
+        for (const key of keys) {
+          const bucket = map.get(key) || [];
+          bucket.push(d);
+          map.set(key, bucket);
+        }
+      } else {
+        const key = groupBy === 'room' ? d.primaryRoom : CATEGORY_LABELS[d.category];
+        const bucket = map.get(key) || [];
+        bucket.push(d);
+        map.set(key, bucket);
+      }
     }
 
-    const entries = Array.from(map.entries());
+    const entries = Array.from(map.entries()).map(
+      ([key, items]): [string, FhemDevice[]] => [
+        key,
+        [...items].sort((a, b) => a.alias.localeCompare(b.alias, 'de')),
+      ]
+    );
     if (groupBy === 'type') {
       const orderLabels = CATEGORY_ORDER.map((c) => CATEGORY_LABELS[c]);
       entries.sort((a, b) => orderLabels.indexOf(a[0]) - orderLabels.indexOf(b[0]));
     } else {
-      entries.sort((a, b) => a[0].localeCompare(b[0], 'de'));
+      entries.sort((a, b) => {
+        if (a[0] === 'Ohne Gruppe') return 1;
+        if (b[0] === 'Ohne Gruppe') return -1;
+        return a[0].localeCompare(b[0], 'de');
+      });
     }
     return entries;
-  }, [filteredDevices, groupBy]);
+  }, [filteredDevices, groupBy, useExplicitFhemGroups]);
 
   const availableGroupKeys = useMemo(() => grouped.map(([k]) => k), [grouped]);
 
@@ -125,6 +164,21 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
     if (selectedGroup === 'ALL') return grouped;
     return grouped.filter(([k]) => k === selectedGroup);
   }, [grouped, selectedGroup]);
+
+  const handleSelectGroupBy = (next: DevicesGroupBy) => {
+    setGroupBy(next);
+    setSelectedGroup('ALL');
+    if (next !== 'group') {
+      onActiveGroupChange?.(null);
+    }
+  };
+
+  const handleSelectGroupKey = (key: string) => {
+    setSelectedGroup(key);
+    if (groupBy === 'group') {
+      onActiveGroupChange?.(key === 'ALL' ? null : key);
+    }
+  };
 
   const toggleCollapse = (groupKey: string) => {
     setCollapsedGroups((prev) => ({...prev, [groupKey]: !prev[groupKey]}));
@@ -136,22 +190,34 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 className="font-display text-xl font-bold text-slate-900 dark:text-slate-100">
-            Geräteübersicht
+            {groupBy === 'group' && selectedGroup !== 'ALL'
+              ? `Gruppe: ${selectedGroup}`
+              : groupBy === 'group'
+                ? 'Gruppenübersicht'
+                : 'Geräteübersicht'}
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
             {filteredDevices.length} von {devices.length} Geräten · {devices.filter((d) => d.isZigbee).length} ZigBee
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
-          {/* Group By Segmented Control */}
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Group By Segmented Control (FHEM Gruppe first) */}
           <div className="inline-flex rounded-xl theme-surface-alt p-1 border theme-border">
             <button
               type="button"
-              onClick={() => {
-                setGroupBy('room');
-                setSelectedGroup('ALL');
-              }}
+              onClick={() => handleSelectGroupBy('group')}
+              className={`min-h-[38px] rounded-lg px-3 text-xs font-semibold transition-colors whitespace-nowrap ${
+                groupBy === 'group'
+                  ? 'bg-[var(--m3-surface)] text-slate-900 shadow-xs dark:text-slate-100'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              Nach Gruppe
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSelectGroupBy('room')}
               className={`min-h-[38px] rounded-lg px-3 text-xs font-semibold transition-colors whitespace-nowrap ${
                 groupBy === 'room'
                   ? 'bg-[var(--m3-surface)] text-slate-900 shadow-xs dark:text-slate-100'
@@ -162,10 +228,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => {
-                setGroupBy('type');
-                setSelectedGroup('ALL');
-              }}
+              onClick={() => handleSelectGroupBy('type')}
               className={`min-h-[38px] rounded-lg px-3 text-xs font-semibold transition-colors whitespace-nowrap ${
                 groupBy === 'type'
                   ? 'bg-[var(--m3-surface)] text-slate-900 shadow-xs dark:text-slate-100'
@@ -196,7 +259,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Liste filtern (Name, Alias, Raum, Status)..."
+            placeholder="Liste filtern (Name, Alias, Raum, Gruppe, Status)..."
             className="min-h-[44px] w-full rounded-xl border theme-surface pl-10 pr-10 text-sm text-slate-900 focus:border-[var(--accent-ring)] focus:outline-none dark:text-slate-100"
           />
           {search && (
@@ -237,12 +300,12 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         </div>
       </div>
 
-      {/* Room / Category Horizontal Selector */}
+      {/* Room / Group / Category Horizontal Selector */}
       {availableGroupKeys.length > 1 && (
         <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
           <button
             type="button"
-            onClick={() => setSelectedGroup('ALL')}
+            onClick={() => handleSelectGroupKey('ALL')}
             className={`min-h-[38px] rounded-xl px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
               selectedGroup === 'ALL'
                 ? 'theme-tonal font-semibold'
@@ -255,7 +318,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             <button
               key={groupKey}
               type="button"
-              onClick={() => setSelectedGroup(groupKey)}
+              onClick={() => handleSelectGroupKey(groupKey)}
               className={`min-h-[38px] rounded-xl px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 tabular-nums ${
                 selectedGroup === groupKey
                   ? 'theme-tonal font-semibold'
@@ -278,7 +341,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
             type="button"
             onClick={() => {
               setFilterMode('all');
-              setSelectedGroup('ALL');
+              handleSelectGroupKey('ALL');
               setSearch('');
             }}
             className="mt-3 min-h-[44px] rounded-xl theme-surface-alt px-4 text-xs font-semibold text-slate-800 hover:opacity-85 dark:text-slate-200"

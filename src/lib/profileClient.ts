@@ -1,4 +1,6 @@
 import type {
+  AppDbBackupItem,
+  AppDbStatusSnapshot,
   AuthStatus,
   ManagedFhemInfo,
   SyncedUserProfile,
@@ -385,3 +387,151 @@ export async function adminTestTelegram(): Promise<{
     return {ok: false, message: 'Server nicht erreichbar.'};
   }
 }
+
+function triggerBrowserBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.style.display = 'none';
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+function extractFilenameFromDisposition(disposition: string | null, fallback: string): string {
+  if (!disposition) return fallback;
+  const match = disposition.match(/filename="([^"]+)"/i);
+  return match && match[1] ? match[1] : fallback;
+}
+
+export async function adminGetDbStatus(): Promise<{
+  ok: boolean;
+  db?: AppDbStatusSnapshot;
+  message?: string;
+}> {
+  try {
+    const res = await fetch('/api/admin/db/status', {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers: buildHeaders(false),
+    });
+    const json = (await res.json()) as {
+      ok?: boolean;
+      db?: AppDbStatusSnapshot;
+      message?: string;
+    };
+    if (!res.ok || !json.ok || !json.db) {
+      return {ok: false, message: json.message || 'Datenbank-Status konnte nicht geladen werden.'};
+    }
+    return {ok: true, db: json.db};
+  } catch {
+    return {ok: false, message: 'Server nicht erreichbar.'};
+  }
+}
+
+export async function adminCreateDbBackup(): Promise<{
+  ok: boolean;
+  backup?: AppDbBackupItem;
+  db?: AppDbStatusSnapshot;
+  message?: string;
+}> {
+  try {
+    const res = await fetch('/api/admin/db/backups', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: buildHeaders(false),
+    });
+    const json = (await res.json()) as {
+      ok?: boolean;
+      backup?: AppDbBackupItem;
+      db?: AppDbStatusSnapshot;
+      message?: string;
+    };
+    if (!res.ok || !json.ok) {
+      return {ok: false, message: json.message || 'SQLite-Backup konnte nicht erstellt werden.'};
+    }
+    return {ok: true, backup: json.backup, db: json.db};
+  } catch {
+    return {ok: false, message: 'Server nicht erreichbar.'};
+  }
+}
+
+export async function adminDownloadDbBackup(
+  filename: string
+): Promise<{ok: boolean; message?: string}> {
+  try {
+    const res = await fetch('/api/admin/db/backups/download', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: buildHeaders(true),
+      body: JSON.stringify({filename}),
+    });
+    if (!res.ok) {
+      const json = (await res.json().catch(() => ({}))) as {message?: string};
+      return {ok: false, message: json.message || 'SQLite-Backup konnte nicht heruntergeladen werden.'};
+    }
+    const blob = await res.blob();
+    const resolvedName = extractFilenameFromDisposition(
+      res.headers.get('content-disposition'),
+      filename
+    );
+    triggerBrowserBlobDownload(blob, resolvedName);
+    return {ok: true};
+  } catch {
+    return {ok: false, message: 'Server nicht erreichbar.'};
+  }
+}
+
+export async function adminDeleteDbBackup(
+  filename: string
+): Promise<{ok: boolean; db?: AppDbStatusSnapshot; message?: string}> {
+  try {
+    const res = await fetch(`/api/admin/db/backups/${encodeURIComponent(filename)}`, {
+      method: 'DELETE',
+      credentials: 'same-origin',
+      headers: buildHeaders(false),
+    });
+    const json = (await res.json()) as {
+      ok?: boolean;
+      db?: AppDbStatusSnapshot;
+      message?: string;
+    };
+    if (!res.ok || !json.ok) {
+      return {ok: false, message: json.message || 'Backup konnte nicht gelöscht werden.'};
+    }
+    return {ok: true, db: json.db};
+  } catch {
+    return {ok: false, message: 'Server nicht erreichbar.'};
+  }
+}
+
+export async function adminExportDb(
+  format: 'sqlite' | 'json'
+): Promise<{ok: boolean; filename?: string; message?: string}> {
+  try {
+    const res = await fetch('/api/admin/db/export', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: buildHeaders(true),
+      body: JSON.stringify({format}),
+    });
+    if (!res.ok) {
+      const json = (await res.json().catch(() => ({}))) as {message?: string};
+      return {ok: false, message: json.message || 'Export fehlgeschlagen.'};
+    }
+    const blob = await res.blob();
+    const fallbackName =
+      format === 'sqlite' ? 'fhem-desk-export.sqlite' : 'fhem-desk-export.json';
+    const resolvedName = extractFilenameFromDisposition(
+      res.headers.get('content-disposition'),
+      fallbackName
+    );
+    triggerBrowserBlobDownload(blob, resolvedName);
+    return {ok: true, filename: resolvedName};
+  } catch {
+    return {ok: false, message: 'Server nicht erreichbar.'};
+  }
+}
+

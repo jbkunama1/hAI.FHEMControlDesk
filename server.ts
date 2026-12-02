@@ -5,14 +5,17 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
+import tls from 'node:tls';
 import {fileURLToPath} from 'node:url';
 import express from 'express';
+import {AppDatabase} from './server/database.ts';
 import {
   TelegramBotService,
   type ServerAiChatResult,
   type ServerFhemExecutionResult,
   type TelegramConfigUpdateInput,
 } from './server/telegramBot.ts';
+import {TlsManager} from './server/tlsManager.ts';
 import {UserProfileStore} from './server/userStore.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -150,8 +153,10 @@ function loadManagedFhemUpstream(): ManagedFhemUpstream | null {
     protocol === 'https' &&
     (process.env.FHEM_UPSTREAM_ACCEPT_SELF_SIGNED || '').trim().toLowerCase() === 'true';
 
-  const envUser = (process.env.FHEM_UPSTREAM_USER || '').trim();
-  const envPass = process.env.FHEM_UPSTREAM_PASS || '';
+  const urlUser = parsed.username ? decodeURIComponent(parsed.username).trim() : '';
+  const urlPass = parsed.password ? decodeURIComponent(parsed.password) : '';
+  const envUser = (process.env.FHEM_UPSTREAM_USER || '').trim() || urlUser;
+  const envPass = process.env.FHEM_UPSTREAM_PASS || urlPass;
   const envApiKey = (process.env.FHEM_UPSTREAM_API_KEY || '').trim();
   const envHeaderName = (process.env.FHEM_UPSTREAM_HEADER_NAME || '').trim();
   const envHeaderVal = (process.env.FHEM_UPSTREAM_HEADER_VALUE || '').trim();
@@ -168,7 +173,7 @@ function loadManagedFhemUpstream(): ManagedFhemUpstream | null {
     rawAuthType === 'query_token'
   ) {
     authType = rawAuthType;
-  } else if (envUser) {
+  } else if (envUser || envPass) {
     authType = 'basic';
   } else if (envApiKey) {
     authType = 'apikey';
@@ -185,7 +190,7 @@ function loadManagedFhemUpstream(): ManagedFhemUpstream | null {
   let queryTokenPair: [string, string] | null = null;
   let hasCredentials = false;
 
-  if (authType === 'basic' && envUser) {
+  if (authType === 'basic' && (envUser || envPass)) {
     const encoded = Buffer.from(`${envUser}:${envPass}`, 'utf8').toString('base64');
     headers.Authorization = `Basic ${encoded}`;
     hasCredentials = true;
@@ -395,6 +400,8 @@ async function validateTargetHost(
   }
 }
 
+let extraTrustedUpstreamCas: string[] = [];
+
 function executeFhemHttpRequest(options: {
   protocol: 'http' | 'https';
   host: string;
@@ -438,6 +445,9 @@ function executeFhemHttpRequest(options: {
       ...(isHttps
         ? {
             rejectUnauthorized: !options.acceptSelfSigned,
+            ...(extraTrustedUpstreamCas.length > 0
+              ? {ca: [...tls.rootCertificates, ...extraTrustedUpstreamCas]}
+              : {}),
           }
         : {}),
     };
@@ -763,16 +773,61 @@ async function createApp() {
   const managedFhem = loadManagedFhemUpstream();
   if (managedFhem) {
     console.log(
-      `FHEM Control Desk: Server-Managed Stack-Modus aktiv (${managedFhem.exclusive ? 'exklusiv' : 'optional'}) -> ${managedFhem.displayTarget}`
+      `FHEM Control Desk: Server-Managed Stack-Modus aktiv (${managedFhem.exclusive ? 'exklusiv' : 'optional'}) -> ${managedFhem.displayTarget} (Auth: ${managedFhem.hasCredentials ? managedFhem.authType : 'keine'})`
     );
   }
   const bootstrapAttempts = new Map<string, {count: number; resetAt: number}>();
 
-  // Server-side Multi-User & Cross-Device Profile Sync Store
+  // Embedded SQLite Database & Multi-User / Cross-Device Profile Sync Store
   const dataDir = process.env.DATA_DIR
     ? path.resolve(process.env.DATA_DIR)
     : path.resolve(__dirname, 'data');
-  const userStore = new UserProfileStore(dataDir);
+  const appDb = new AppDatabase(dataDir);
+  const userStore = new UserProfileStore(appDb);
+  const tlsManager = new TlsManager(dataDir);
+  await tlsManager.init();
+  extraTrustedUpstreamCas = tlsManager.getTrustedUpstreamPems();
+
+  const envHttpsPortRaw = Number((process.env.HTTPS_PORT || '').trim());
+  const envHttpsPort =
+    Number.isInteger(envHttpsPortRaw) && envHttpsPortRaw > 0 && envHttpsPortRaw <= 65535 && envHttpsPortRaw !== PORT
+      ? envHttpsPortRaw
+      : null;
+  let httpsServer: https.Server | null = null;
+  const httpsRuntime: {listening: boolean; port: number | null} = {listening: false, port: null};
+
+  const syncOrStartHttpsServer = async (): Promise<void> => {
+    if (!envHttpsPort) return;
+    const creds = await tlsManager.getServerTlsCredentials();
+    if (!creds) return;
+    if (httpsServer && httpsRuntime.listening) {
+      httpsServer.setSecureContext({
+        key: creds.key,
+        cert: creds.cert,
+        ...(creds.ca ? {ca: creds.ca} : {}),
+      });
+      return;
+    }
+    const server = https.createServer(
+      {
+        key: creds.key,
+        cert: creds.cert,
+        ...(creds.ca ? {ca: creds.ca} : {}),
+      },
+      app
+    );
+    server.on('error', (err) => {
+      console.warn(`FHEM Control Desk: HTTPS-Listener auf Port ${envHttpsPort} konnte nicht gestartet werden:`, err.message);
+      httpsRuntime.listening = false;
+      httpsRuntime.port = null;
+    });
+    server.listen(envHttpsPort, HOST, () => {
+      httpsRuntime.listening = true;
+      httpsRuntime.port = envHttpsPort;
+      console.log(`FHEM Control Desk HTTPS-Server aktiv auf https://${HOST}:${envHttpsPort} (${creds.source})`);
+    });
+    httpsServer = server;
+  };
 
   const SESSION_COOKIE_NAME = 'fhem_desk_session';
   const REMEMBER_ME_MAX_AGE_SEC = 30 * 24 * 60 * 60; // 30 days
@@ -1304,7 +1359,9 @@ async function createApp() {
           latencyMs: result.latencyMs,
           data: '',
           errorCode: 'AUTH_FAILED',
-          message: 'FHEM-Authentifizierung fehlgeschlagen (HTTP 401).',
+          message: managedFhem.hasCredentials
+            ? 'FHEM-Authentifizierung fehlgeschlagen (HTTP 401) – Zugangsdaten (FHEM_UPSTREAM_USER / FHEM_UPSTREAM_PASS) wurden von FHEM abgelehnt.'
+            : 'FHEM-Authentifizierung fehlgeschlagen (HTTP 401) – keine Zugangsdaten in FHEM_UPSTREAM_USER / FHEM_UPSTREAM_PASS hinterlegt.',
         };
       }
       if (result.statusCode >= 400 || result.statusCode < 200) {
@@ -1564,9 +1621,10 @@ async function createApp() {
     }
   };
 
-  // Integrated Telegram Admin & AI Bot Service (Long-Polling, encrypted persistence in DATA_DIR)
+  // Integrated Telegram Admin & AI Bot Service (Long-Polling, encrypted persistence in SQLite)
   const telegramBot = new TelegramBotService({
     dataDir,
+    db: appDb,
     hasFhemUpstream: () => Boolean(managedFhem),
     getFhemDisplayTarget: () => managedFhem?.displayTarget || null,
     executeFhem: (cmd, timeoutMs) => executeManagedFhemCommand(cmd, timeoutMs),
@@ -1687,6 +1745,188 @@ async function createApp() {
         ok: false,
         errorCode: 'TELEGRAM_TEST_ERROR',
         message: 'Testnachricht konnte nicht gesendet werden.',
+      });
+    }
+  });
+
+  // -------------------- APP SQLITE DATABASE BACKUP & EXPORT (ADMIN ONLY) --------------------
+
+  app.get('/api/admin/db/status', async (req, res) => {
+    const auth = await requireAdminSession(
+      req,
+      res,
+      'Nur Administratoren dürfen den Datenbank-Status und DB-Backups einsehen.'
+    );
+    if (!auth) return;
+    try {
+      const db = await appDb.getStatus();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ok: true, db});
+    } catch {
+      res.status(500).json({
+        ok: false,
+        errorCode: 'DB_STATUS_ERROR',
+        message: 'Datenbank-Status konnte nicht geladen werden.',
+      });
+    }
+  });
+
+  app.post('/api/admin/db/backups', async (req, res) => {
+    if (!requireAppHeader(req, res)) return;
+    const auth = await requireAdminSession(
+      req,
+      res,
+      'Nur Administratoren dürfen SQLite-Datenbank-Backups erstellen.'
+    );
+    if (!auth) return;
+    try {
+      const backup = await appDb.createBackup();
+      const db = await appDb.getStatus();
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(201).json({ok: true, backup, db});
+    } catch {
+      res.status(500).json({
+        ok: false,
+        errorCode: 'DB_BACKUP_ERROR',
+        message: 'SQLite-Backup konnte nicht erstellt werden.',
+      });
+    }
+  });
+
+  app.post('/api/admin/db/backups/download', async (req, res) => {
+    if (!requireAppHeader(req, res)) return;
+    const auth = await requireAdminSession(
+      req,
+      res,
+      'Nur Administratoren dürfen SQLite-Backups herunterladen.'
+    );
+    if (!auth) return;
+
+    const body = (req.body || {}) as {filename?: string};
+    const filename = typeof body.filename === 'string' ? body.filename.trim() : '';
+    if (!appDb.isSafeBackupFilename(filename)) {
+      res.status(400).json({
+        ok: false,
+        errorCode: 'INVALID_FILENAME',
+        message: 'Ungültiger Backup-Dateiname.',
+      });
+      return;
+    }
+
+    try {
+      const buf = await appDb.readBackupBuffer(filename);
+      if (!buf) {
+        res.status(404).json({
+          ok: false,
+          errorCode: 'BACKUP_NOT_FOUND',
+          message: 'Die angeforderte SQLite-Backup-Datei wurde nicht gefunden.',
+        });
+        return;
+      }
+      res.status(200);
+      res.setHeader('Content-Type', 'application/vnd.sqlite3');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.setHeader('Content-Length', String(buf.byteLength));
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(buf);
+    } catch {
+      res.status(500).json({
+        ok: false,
+        errorCode: 'DB_DOWNLOAD_ERROR',
+        message: 'SQLite-Backup konnte nicht heruntergeladen werden.',
+      });
+    }
+  });
+
+  app.delete('/api/admin/db/backups/:filename', async (req, res) => {
+    if (!requireAppHeader(req, res)) return;
+    const auth = await requireAdminSession(
+      req,
+      res,
+      'Nur Administratoren dürfen SQLite-Backups löschen.'
+    );
+    if (!auth) return;
+
+    const filename = typeof req.params.filename === 'string' ? req.params.filename.trim() : '';
+    if (!appDb.isSafeBackupFilename(filename)) {
+      res.status(400).json({
+        ok: false,
+        errorCode: 'INVALID_FILENAME',
+        message: 'Ungültiger Backup-Dateiname.',
+      });
+      return;
+    }
+
+    try {
+      const deleted = await appDb.deleteBackup(filename);
+      if (!deleted) {
+        res.status(404).json({
+          ok: false,
+          errorCode: 'BACKUP_NOT_FOUND',
+          message: 'Backup-Datei wurde nicht gefunden.',
+        });
+        return;
+      }
+      const db = await appDb.getStatus();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ok: true, db});
+    } catch {
+      res.status(500).json({
+        ok: false,
+        errorCode: 'DB_DELETE_ERROR',
+        message: 'SQLite-Backup konnte nicht gelöscht werden.',
+      });
+    }
+  });
+
+  app.post('/api/admin/db/export', async (req, res) => {
+    if (!requireAppHeader(req, res)) return;
+    const auth = await requireAdminSession(
+      req,
+      res,
+      'Nur Administratoren dürfen die App-Datenbank exportieren.'
+    );
+    if (!auth) return;
+
+    const body = (req.body || {}) as {format?: string};
+    const format = body.format === 'json' ? 'json' : body.format === 'sqlite' ? 'sqlite' : null;
+    if (!format) {
+      res.status(400).json({
+        ok: false,
+        errorCode: 'INVALID_FORMAT',
+        message: 'Ungültiges Export-Format. Erlaubt sind "sqlite" und "json".',
+      });
+      return;
+    }
+
+    try {
+      if (format === 'sqlite') {
+        const {filename, buffer} = await appDb.exportLiveSqliteBuffer();
+        res.status(200);
+        res.setHeader('Content-Type', 'application/vnd.sqlite3');
+        res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+        res.setHeader('Content-Length', String(buffer.byteLength));
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.send(buffer);
+        return;
+      }
+
+      const {filename, payload} = appDb.exportSafeJsonSnapshot();
+      const jsonBuf = Buffer.from(JSON.stringify(payload, null, 2), 'utf8');
+      res.status(200);
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.setHeader('Content-Length', String(jsonBuf.byteLength));
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(jsonBuf);
+    } catch {
+      res.status(500).json({
+        ok: false,
+        errorCode: 'DB_EXPORT_ERROR',
+        message: 'Datenbank-Export fehlgeschlagen.',
       });
     }
   });
@@ -2643,6 +2883,308 @@ async function createApp() {
     });
   });
 
+  // ===========================================================================
+  // HTTPS & Certificate Manager Routes (Public CA Download + Admin PKI Control)
+  // ===========================================================================
+
+  // Public non-secret TLS availability & fingerprint info (so phones can download CA before login)
+  app.get('/api/tls/public-info', async (_req, res) => {
+    try {
+      const info = await tlsManager.getPublicInfo(httpsRuntime);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ok: true, info});
+    } catch {
+      res.status(500).json({ok: false, message: 'Zertifikatsstatus konnte nicht geladen werden.'});
+    }
+  });
+
+  // Public Root CA / Certificate download (.crt PEM — triggers Android/Linux/Windows cert installer)
+  app.get('/api/tls/ca.crt', async (_req, res) => {
+    try {
+      const ca = await tlsManager.getDownloadableCaCert();
+      if (!ca) {
+        res.status(404).type('text/plain').send('Noch kein HTTPS-Zertifikat auf dem Server hinterlegt.');
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', 'application/x-x509-ca-cert');
+      res.setHeader('Content-Disposition', 'attachment; filename="fhem-control-desk-ca.crt"');
+      res.send(ca.pem);
+    } catch {
+      res.status(500).type('text/plain').send('Zertifikat konnte nicht ausgeliefert werden.');
+    }
+  });
+
+  // Public Root CA download (.cer DER binary — compatible with iOS/Android/Windows)
+  app.get('/api/tls/ca.cer', async (_req, res) => {
+    try {
+      const ca = await tlsManager.getDownloadableCaCert();
+      if (!ca) {
+        res.status(404).type('text/plain').send('Noch kein HTTPS-Zertifikat auf dem Server hinterlegt.');
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', 'application/pkix-cert');
+      res.setHeader('Content-Disposition', 'attachment; filename="fhem-control-desk-ca.cer"');
+      res.send(ca.der);
+    } catch {
+      res.status(500).type('text/plain').send('Zertifikat konnte nicht ausgeliefert werden.');
+    }
+  });
+
+  // Public Apple iOS/iPadOS Configuration Profile (.mobileconfig) embedding ONLY the public Root CA
+  app.get('/api/tls/ca.mobileconfig', async (req, res) => {
+    try {
+      const ca = await tlsManager.getDownloadableCaCert();
+      if (!ca) {
+        res.status(404).type('text/plain').send('Noch kein HTTPS-Zertifikat auf dem Server hinterlegt.');
+        return;
+      }
+      const hostHint = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
+      const xml = tlsManager.buildAppleMobileConfig(ca, hostHint);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', 'application/x-apple-aspen-config; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="fhem-control-desk-ca.mobileconfig"');
+      res.send(xml);
+    } catch {
+      res.status(500).type('text/plain').send('iOS-Profil konnte nicht erstellt werden.');
+    }
+  });
+
+  // Ready-to-use Android network_security_config.xml for self-built Android apps / WebViews / APKs
+  app.get('/api/tls/android-network-security-config.xml', async (req, res) => {
+    try {
+      const info = await tlsManager.getPublicInfo(httpsRuntime);
+      const reqHost = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
+      const queryHosts = typeof req.query.hosts === 'string' ? req.query.hosts.split(',') : [];
+      const domains = [
+        ...queryHosts,
+        ...(info.serverCert?.sans || []),
+        ...(info.caCert?.sans || []),
+        ...(reqHost ? [reqHost] : []),
+      ];
+      const xml = tlsManager.buildAndroidNetworkSecurityConfig(domains);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="network_security_config.xml"');
+      res.send(xml);
+    } catch {
+      res.status(500).type('text/plain').send('Android-Konfiguration konnte nicht erstellt werden.');
+    }
+  });
+
+  // Admin: Full TLS & Certificate Status
+  app.get('/api/admin/tls', async (req, res) => {
+    const auth = await requireAdminSession(
+      req,
+      res,
+      'Nur Administratoren dürfen HTTPS-Zertifikate verwalten.'
+    );
+    if (!auth) return;
+    try {
+      const status = await tlsManager.getAdminStatus(httpsRuntime, envHttpsPort);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ok: true, status});
+    } catch {
+      res.status(500).json({ok: false, message: 'TLS-Status konnte nicht geladen werden.'});
+    }
+  });
+
+  // Admin: Generate own Root CA + SAN Server TLS Certificate
+  app.post('/api/admin/tls/generate', async (req, res) => {
+    if (!requireAppHeader(req, res)) return;
+    const auth = await requireAdminSession(
+      req,
+      res,
+      'Nur Administratoren dürfen HTTPS-Zertifikate erzeugen.'
+    );
+    if (!auth) return;
+    const body = (req.body || {}) as {
+      commonName?: string;
+      hosts?: string[];
+      forceNewCa?: boolean;
+    };
+    const hosts = Array.isArray(body.hosts)
+      ? body.hosts.filter((h): h is string => typeof h === 'string')
+      : [];
+    try {
+      const result = await tlsManager.generateSelfHostedPki({
+        commonName: typeof body.commonName === 'string' ? body.commonName : undefined,
+        hosts,
+        forceNewCa: body.forceNewCa === true,
+      });
+      await syncOrStartHttpsServer();
+      const status = await tlsManager.getAdminStatus(httpsRuntime, envHttpsPort);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        reusedExistingCa: result.reusedExistingCa,
+        status,
+        message: result.reusedExistingCa
+          ? 'Neues Server-Zertifikat mit der bestehenden Root-CA erzeugt (Handys müssen die CA nicht neu installieren).'
+          : 'Neue Root-CA und Server-Zertifikat wurden erfolgreich erzeugt.',
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Zertifikatserzeugung fehlgeschlagen.';
+      res.status(400).json({ok: false, message});
+    }
+  });
+
+  // Admin: Import external public CA certificate (e.g. Caddy root.crt, Nginx Proxy Manager, FritzBox)
+  app.post('/api/admin/tls/import-ca', async (req, res) => {
+    if (!requireAppHeader(req, res)) return;
+    const auth = await requireAdminSession(
+      req,
+      res,
+      'Nur Administratoren dürfen CA-Zertifikate importieren.'
+    );
+    if (!auth) return;
+    const body = (req.body || {}) as {pem?: string};
+    if (typeof body.pem !== 'string' || !body.pem.trim()) {
+      res.status(400).json({ok: false, message: 'Bitte ein gültiges PEM-Zertifikat übermitteln.'});
+      return;
+    }
+    try {
+      await tlsManager.importExternalCaCert(body.pem);
+      const status = await tlsManager.getAdminStatus(httpsRuntime, envHttpsPort);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        status,
+        message: 'Externes Zertifikat gespeichert und für den 1-Klick-Download auf Handy & App freigegeben.',
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Import fehlgeschlagen.';
+      res.status(400).json({ok: false, message});
+    }
+  });
+
+  // Admin: Remove imported external CA override (reverts to generated CA if present)
+  app.delete('/api/admin/tls/imported-ca', async (req, res) => {
+    if (!requireAppHeader(req, res)) return;
+    const auth = await requireAdminSession(
+      req,
+      res,
+      'Nur Administratoren dürfen importierte Zertifikate entfernen.'
+    );
+    if (!auth) return;
+    try {
+      await tlsManager.clearImportedCaCert();
+      const status = await tlsManager.getAdminStatus(httpsRuntime, envHttpsPort);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ok: true, status});
+    } catch {
+      res.status(500).json({ok: false, message: 'Importiertes Zertifikat konnte nicht entfernt werden.'});
+    }
+  });
+
+  // Admin: Inspect/Fetch public TLS certificate from an allowed HTTPS server (Reverse Proxy / FHEM)
+  app.post('/api/admin/tls/fetch-remote', async (req, res) => {
+    if (!requireAppHeader(req, res)) return;
+    const auth = await requireAdminSession(
+      req,
+      res,
+      'Nur Administratoren dürfen Server-Zertifikate abrufen.'
+    );
+    if (!auth) return;
+    const body = (req.body || {}) as {targetUrl?: string};
+    const rawTarget = typeof body.targetUrl === 'string' ? body.targetUrl.trim() : '';
+    if (!rawTarget) {
+      res.status(400).json({ok: false, message: 'Bitte eine HTTPS-Adresse angeben (z. B. https://192.168.178.15:8443).'});
+      return;
+    }
+
+    let parsed: URL;
+    try {
+      const normalized = /^https?:\/\//i.test(rawTarget) ? rawTarget : `https://${rawTarget}`;
+      parsed = new URL(normalized);
+    } catch {
+      res.status(400).json({ok: false, message: 'Ungültige URL. Beispiel: https://fhem.fritz.box:443'});
+      return;
+    }
+
+    const cleanHost = parsed.hostname.replace(/^\[|\]$/g, '').trim().toLowerCase();
+    const port = parsed.port ? Number(parsed.port) : 443;
+    if (!cleanHost || !Number.isInteger(port) || port < 1 || port > 65535) {
+      res.status(400).json({ok: false, message: 'Ungültiger Host oder Port.'});
+      return;
+    }
+
+    // Allow either the server-configured managed FHEM upstream host or validate against SSRF allowlist
+    const matchesManagedUpstream = Boolean(managedFhem && managedFhem.host === cleanHost);
+    if (!matchesManagedUpstream) {
+      const hostCheck = await validateTargetHost(cleanHost, 'FHEM_ALLOWED_HOSTS');
+      if (!hostCheck.ok) {
+        res.status(400).json({
+          ok: false,
+          message:
+            hostCheck.code === 'PRIVATE_LAN_PROXY_BLOCKED'
+              ? `Lokale LAN-Adresse „${cleanHost}“ ist über den Proxy gesperrt. Trage den Host in FHEM_ALLOWED_HOSTS ein oder lade die .crt-Datei direkt hoch.`
+              : hostCheck.message,
+        });
+        return;
+      }
+    }
+
+    try {
+      const result = await tlsManager.fetchRemoteTlsCertificate(cleanHost, port);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ok: true, result});
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Zertifikat konnte nicht abgerufen werden.';
+      res.status(400).json({ok: false, message});
+    }
+  });
+
+  // Admin: Trust an upstream FHEM server's certificate in backend proxy
+  app.post('/api/admin/tls/trust-upstream', async (req, res) => {
+    if (!requireAppHeader(req, res)) return;
+    const auth = await requireAdminSession(
+      req,
+      res,
+      'Nur Administratoren dürfen vertrauenswürdige Upstream-Zertifikate verwalten.'
+    );
+    if (!auth) return;
+    const body = (req.body || {}) as {pem?: string; label?: string};
+    if (typeof body.pem !== 'string' || !body.pem.trim()) {
+      res.status(400).json({ok: false, message: 'Bitte ein PEM-Zertifikat angeben.'});
+      return;
+    }
+    try {
+      await tlsManager.addTrustedUpstreamCa(body.pem, typeof body.label === 'string' ? body.label : undefined);
+      extraTrustedUpstreamCas = tlsManager.getTrustedUpstreamPems();
+      const status = await tlsManager.getAdminStatus(httpsRuntime, envHttpsPort);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        status,
+        message: 'Zertifikat im serverseitigen Trust-Store hinterlegt — HTTPS-Verbindungen zu FHEM werden jetzt sicher geprüft.',
+      });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Speichern fehlgeschlagen.';
+      res.status(400).json({ok: false, message});
+    }
+  });
+
+  app.delete('/api/admin/tls/trust-upstream/:fingerprint', async (req, res) => {
+    if (!requireAppHeader(req, res)) return;
+    const auth = await requireAdminSession(
+      req,
+      res,
+      'Nur Administratoren dürfen vertrauenswürdige Upstream-Zertifikate entfernen.'
+    );
+    if (!auth) return;
+    try {
+      await tlsManager.removeTrustedUpstreamCa(req.params.fingerprint || '');
+      extraTrustedUpstreamCas = tlsManager.getTrustedUpstreamPems();
+      const status = await tlsManager.getAdminStatus(httpsRuntime, envHttpsPort);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ok: true, status});
+    } catch {
+      res.status(500).json({ok: false, message: 'Zertifikat konnte nicht entfernt werden.'});
+    }
+  });
+
   const httpServer = http.createServer(app);
   let viteInstance: Awaited<ReturnType<(typeof import('vite'))['createServer']>> | null = null;
 
@@ -2728,6 +3270,7 @@ async function createApp() {
 
   httpServer.listen(PORT, HOST, () => {
     console.log(`FHEM Control Desk server running on http://${HOST}:${PORT}`);
+    void syncOrStartHttpsServer();
   });
 
   let shuttingDown = false;
@@ -2739,8 +3282,18 @@ async function createApp() {
     Promise.allSettled([
       Promise.resolve(telegramBot.stop()),
       Promise.resolve(viteInstance?.close()),
+      new Promise<void>((resolve) => {
+        if (!httpsServer) {
+          resolve();
+          return;
+        }
+        httpsServer.close(() => resolve());
+      }),
     ]).finally(() => {
-      httpServer.close(() => process.exit(0));
+      httpServer.close(() => {
+        appDb.close();
+        process.exit(0);
+      });
     });
   };
 

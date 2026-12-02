@@ -5,6 +5,7 @@ import {
   Bell,
   Bot,
   CheckCircle2,
+  Download,
   ExternalLink,
   Eye,
   EyeOff,
@@ -817,6 +818,44 @@ export const TelegramAdminSection: React.FC<TelegramAdminSectionProps> = ({
           };
         }}
       />
+
+      {/* Telegram Bot Profile Picture & Favicon Download Card */}
+      <div className="rounded-2xl border theme-surface p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="flex items-center gap-3.5 min-w-0">
+          <img
+            src="/telegram-logo.png"
+            alt="FHEM Control Desk Telegram-Logo"
+            className="h-14 w-14 rounded-full object-cover border theme-border shadow-sm shrink-0"
+            referrerPolicy="no-referrer"
+          />
+          <div className="min-w-0">
+            <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Telegram-Bot Profilbild & App-Logo
+            </h3>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+              Lade das quadratische 512×512 PNG herunter und setze es im <code className="font-mono">@BotFather</code> mit <code className="font-mono">/setuserpic</code> als Bot-Avatar.
+            </p>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <a
+            href="/telegram-logo.png"
+            download="fhem-control-desk-telegram-logo.png"
+            className="flex min-h-[40px] items-center gap-1.5 rounded-xl theme-btn-primary px-3.5 text-xs font-semibold whitespace-nowrap"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>Telegram-Bild (.png)</span>
+          </a>
+          <a
+            href="/favicon.ico"
+            download="favicon.ico"
+            className="flex min-h-[40px] items-center gap-1.5 rounded-xl theme-surface-alt px-3.5 text-xs font-semibold text-slate-700 hover:opacity-85 dark:text-slate-200 whitespace-nowrap"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>Favicon (.ico)</span>
+          </a>
+        </div>
+      </div>
 
       {/* Recent Activity Log */}
       <div className="rounded-2xl border theme-surface p-5 space-y-3">

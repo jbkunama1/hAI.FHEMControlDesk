@@ -1,5 +1,5 @@
 import React from 'react';
-import {AlertTriangle, Palette, RefreshCw, Search, Sparkles, User, Wifi, WifiOff} from 'lucide-react';
+import {AlertTriangle, RefreshCw, Search, Sparkles, User, Wifi, WifiOff} from 'lucide-react';
 import type {ConnectionStatus, UserAccount} from '../types/fhem';
 import {useOnlineStatus} from '../hooks/usePWAInstall';
 
@@ -10,7 +10,6 @@ interface AppHeaderProps {
   onRefresh: () => void;
   onOpenSearch: () => void;
   onOpenSaveConfig: () => void;
-  onOpenThemePicker: () => void;
   onOpenAssistant: () => void;
   onOpenAccount: () => void;
 }
@@ -29,7 +28,6 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
   onRefresh,
   onOpenSearch,
   onOpenSaveConfig,
-  onOpenThemePicker,
   onOpenAssistant,
   onOpenAccount,
 }) => {
@@ -136,16 +134,6 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
             className="flex h-10 w-10 items-center justify-center rounded-xl text-slate-600 transition-colors hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/10"
           >
             <Sparkles className="h-4.5 w-4.5 theme-text" />
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenThemePicker}
-            aria-label="Design und Farbthemes öffnen"
-            title="Design & Farbthemes"
-            className="flex h-10 w-10 items-center justify-center rounded-xl text-slate-600 transition-colors hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-white/10"
-          >
-            <Palette className="h-4.5 w-4.5 theme-text" />
           </button>
 
           <button

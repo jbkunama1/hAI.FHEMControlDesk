@@ -6,26 +6,34 @@ import {
   ImagePlus,
   LineChart,
   Minus,
+  Pencil,
   Plus,
   Power,
   RefreshCw,
+  Save,
   Send,
   Square,
   Star,
   Trash2,
+  Wrench,
   X,
 } from 'lucide-react';
 import type {FhemDevice} from '../types/fhem';
 import {generateDeviceHistory} from '../lib/fhemSeedData';
 import {extractChartableReadings} from '../lib/sensorHistory';
+import {buildAllAvailableAttrs, parseFhemSpecList} from '../lib/fhemAdminParser';
 import {SmartVisualImage} from './SmartVisualImage';
 import {ColorPickerControl} from './ColorPickerControl';
+import {DeviceFhemAdminPanel} from './DeviceFhemAdminPanel';
 
 interface DeviceDetailSheetProps {
   device: FhemDevice | null;
   isFavorite: boolean;
   deviceImage?: string | null;
+  unsavedChanges?: boolean;
   onClose: () => void;
+  onSelectDeviceName?: (deviceName: string) => void;
+  onSaveConfig?: () => void;
   onToggleFavorite: (deviceName: string) => void;
   onEditDeviceImage?: (device: FhemDevice) => void;
   onOpenChart?: (deviceName: string, readingKey?: string) => void;
@@ -33,13 +41,16 @@ interface DeviceDetailSheetProps {
   onRequestDeleteDevice: (device: FhemDevice) => void;
 }
 
-type DetailTab = 'control' | 'readings' | 'attributes';
+type DetailTab = 'control' | 'readings' | 'attributes' | 'admin';
 
 export const DeviceDetailSheet: React.FC<DeviceDetailSheetProps> = ({
   device,
   isFavorite,
   deviceImage = null,
+  unsavedChanges = false,
   onClose,
+  onSelectDeviceName,
+  onSaveConfig,
   onToggleFavorite,
   onEditDeviceImage,
   onOpenChart,
@@ -49,24 +60,95 @@ export const DeviceDetailSheet: React.FC<DeviceDetailSheetProps> = ({
   const [activeTab, setActiveTab] = useState<DetailTab>('control');
   const [pctVal, setPctVal] = useState(0);
   const [ctVal, setCtVal] = useState(2900);
-  const [customSetCmd, setCustomSetCmd] = useState('');
-  const [readingFilter, setReadingFilter] = useState('');
-  const [getResultBanner, setGetResultBanner] = useState<string | null>(null);
 
-  // Attribute editor state
+  // FHEMWEB `set <device>` bar state
+  const [selectedSetCmd, setSelectedSetCmd] = useState('');
+  const [setArgVal, setSetArgVal] = useState('');
+  const [rawSetMode, setRawSetMode] = useState(false);
+  const [customSetCmd, setCustomSetCmd] = useState('');
+  const [setFeedback, setSetFeedback] = useState<string | null>(null);
+
+  // Readings + FHEMWEB `get <device>` + `setreading` state
+  const [readingFilter, setReadingFilter] = useState('');
+  const [selectedGetCmd, setSelectedGetCmd] = useState('');
+  const [getArgVal, setGetArgVal] = useState('');
+  const [getResultBanner, setGetResultBanner] = useState<string | null>(null);
+  const [showSetReadingForm, setShowSetReadingForm] = useState(false);
+  const [newReadingKey, setNewReadingKey] = useState('');
+  const [newReadingVal, setNewReadingVal] = useState('');
+
+  // Complete FHEMWEB Attribute editor state
+  const [attrFilter, setAttrFilter] = useState('');
+  const [customAttrMode, setCustomAttrMode] = useState(false);
   const [newAttrKey, setNewAttrKey] = useState('alias');
   const [newAttrVal, setNewAttrVal] = useState('');
+  const [attrUseFreeText, setAttrUseFreeText] = useState(false);
+  const [attrFeedback, setAttrFeedback] = useState<string | null>(null);
   const [editingAttrKey, setEditingAttrKey] = useState<string | null>(null);
   const [editingAttrVal, setEditingAttrVal] = useState('');
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+
+  const parsedSetSpecs = useMemo(
+    () => (device ? parseFhemSpecList(device.possibleSets) : []),
+    [device?.possibleSets]
+  );
+
+  const parsedGetSpecs = useMemo(
+    () => (device ? parseFhemSpecList(device.possibleGets) : []),
+    [device?.possibleGets]
+  );
+
+  const allAvailableAttrs = useMemo(
+    () => (device ? buildAllAvailableAttrs(device) : []),
+    [device?.possibleAttrs, device?.attributes]
+  );
+
+  const attrSpecByName = useMemo(() => {
+    const map = new Map<string, (typeof allAvailableAttrs)[number]>();
+    for (const item of allAvailableAttrs) {
+      map.set(item.name, item);
+    }
+    return map;
+  }, [allAvailableAttrs]);
 
   useEffect(() => {
     if (device) {
       setPctVal(device.pct ?? 0);
       setCtVal(device.ct ?? 2900);
       setGetResultBanner(null);
+      setSetFeedback(null);
+      setAttrFeedback(null);
       setEditingAttrKey(null);
+      setShowSetReadingForm(false);
+      setNewReadingKey('');
+      setNewReadingVal('');
+      setAttrFilter('');
+      setCustomAttrMode(false);
+      setAttrUseFreeText(false);
+      setRawSetMode(false);
       setActiveTab('control');
+
+      const sets = parseFhemSpecList(device.possibleSets);
+      if (sets.length > 0) {
+        setSelectedSetCmd(sets[0].name);
+        setSetArgVal(
+          sets[0].kind === 'select'
+            ? (sets[0].options?.[0] ?? '')
+            : sets[0].kind === 'slider'
+              ? String(sets[0].slider?.min ?? 0)
+              : ''
+        );
+      } else {
+        setSelectedSetCmd('');
+        setSetArgVal('');
+      }
+
+      const gets = parseFhemSpecList(device.possibleGets);
+      setSelectedGetCmd(gets[0]?.name || '');
+      setGetArgVal('');
+
+      setNewAttrKey('alias');
+      setNewAttrVal(device.attributes.alias ?? '');
     }
   }, [device?.name]);
 
@@ -136,12 +218,83 @@ export const DeviceDetailSheet: React.FC<DeviceDetailSheetProps> = ({
 
   const activePoint = hoverIdx !== null && svgPoints[hoverIdx] ? svgPoints[hoverIdx] : svgPoints[svgPoints.length - 1];
 
-  const handleGetReading = async (readingName: string) => {
-    const res = await onExecuteCommand(`get ${device.name} ${readingName}`);
-    if (res.ok) {
-      setGetResultBanner(`get ${device.name} ${readingName} → ${res.data || 'OK'}`);
+  const selectedSetSpec = parsedSetSpecs.find((s) => s.name === selectedSetCmd) || null;
+  const selectedGetSpec = parsedGetSpecs.find((g) => g.name === selectedGetCmd) || null;
+  const selectedAttrSpec = attrSpecByName.get(newAttrKey) || null;
+
+  const filteredAvailableAttrs = allAvailableAttrs.filter((item) => {
+    const q = attrFilter.trim().toLowerCase();
+    if (!q) return true;
+    return item.name.toLowerCase().includes(q);
+  });
+
+  const handleSelectSetCmd = (cmdName: string) => {
+    setSelectedSetCmd(cmdName);
+    const spec = parsedSetSpecs.find((s) => s.name === cmdName);
+    if (!spec || spec.kind === 'noArg') {
+      setSetArgVal('');
+    } else if (spec.kind === 'select') {
+      setSetArgVal(spec.options?.[0] ?? '');
+    } else if (spec.kind === 'slider') {
+      setSetArgVal(String(spec.slider?.min ?? 0));
     } else {
-      setGetResultBanner(`Fehler: ${res.errorMessage || 'Abfrage fehlgeschlagen'}`);
+      setSetArgVal('');
+    }
+  };
+
+  const handleSelectAttrKey = (attrName: string) => {
+    setNewAttrKey(attrName);
+    setAttrUseFreeText(false);
+    const existing = device.attributes[attrName];
+    if (existing !== undefined) {
+      setNewAttrVal(existing);
+      const spec = attrSpecByName.get(attrName);
+      if (spec?.kind === 'select' && spec.options && !spec.options.includes(existing)) {
+        setAttrUseFreeText(true);
+      }
+    } else {
+      const spec = attrSpecByName.get(attrName);
+      setNewAttrVal(spec?.kind === 'select' ? (spec.options?.[0] ?? '') : '');
+    }
+  };
+
+  const handleGetReading = async (readingName: string, extraArg?: string) => {
+    const cleanArg = extraArg?.trim();
+    const cmd = cleanArg
+      ? `get ${device.name} ${readingName} ${cleanArg}`
+      : `get ${device.name} ${readingName}`;
+    const res = await onExecuteCommand(cmd);
+    if (res.ok) {
+      setGetResultBanner(`${cmd} → ${res.data.trim() || 'OK'}`);
+    } else {
+      setGetResultBanner(`Fehler (${cmd}): ${res.errorMessage || 'Abfrage fehlgeschlagen'}`);
+    }
+  };
+
+  const handleSetReading = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const rKey = newReadingKey.trim();
+    const rVal = newReadingVal.trim();
+    if (!rKey || !rVal) return;
+    const cmd = `setreading ${device.name} ${rKey} ${rVal}`;
+    const res = await onExecuteCommand(cmd);
+    if (res.ok) {
+      setGetResultBanner(`${cmd} → OK`);
+      setNewReadingKey('');
+      setNewReadingVal('');
+      setShowSetReadingForm(false);
+    } else {
+      setGetResultBanner(`Fehler: ${res.errorMessage || 'setreading fehlgeschlagen'}`);
+    }
+  };
+
+  const handleDeleteReading = async (readingName: string) => {
+    const cmd = `deletereading ${device.name} ${readingName}`;
+    const res = await onExecuteCommand(cmd);
+    if (res.ok) {
+      setGetResultBanner(`${cmd} → entfernt`);
+    } else {
+      setGetResultBanner(`Fehler: ${res.errorMessage || 'deletereading fehlgeschlagen'}`);
     }
   };
 
@@ -149,21 +302,45 @@ export const DeviceDetailSheet: React.FC<DeviceDetailSheetProps> = ({
     const cleanKey = key.trim();
     const cleanVal = val.trim();
     if (!cleanKey || !cleanVal) return;
-    await onExecuteCommand(`attr ${device.name} ${cleanKey} ${cleanVal}`);
+    const cmd = `attr ${device.name} ${cleanKey} ${cleanVal}`;
+    const res = await onExecuteCommand(cmd);
     setEditingAttrKey(null);
-    setNewAttrVal('');
+    if (res.ok) {
+      setAttrFeedback(`Gesetzt: attr ${device.name} ${cleanKey} ${cleanVal}`);
+    } else {
+      setAttrFeedback(`Fehler: ${res.errorMessage || 'Attribut konnte nicht gesetzt werden'}`);
+    }
   };
 
   const handleDeleteAttr = async (key: string) => {
-    await onExecuteCommand(`deleteattr ${device.name} ${key}`);
+    const res = await onExecuteCommand(`deleteattr ${device.name} ${key}`);
+    if (res.ok) {
+      setAttrFeedback(`Entfernt: deleteattr ${device.name} ${key}`);
+      if (newAttrKey === key) setNewAttrVal('');
+    } else {
+      setAttrFeedback(`Fehler: ${res.errorMessage || 'Attribut konnte nicht entfernt werden'}`);
+    }
   };
 
-  const handleCustomSet = async (e: React.FormEvent) => {
+  const handleFhemSetSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmed = customSetCmd.trim();
-    if (!trimmed) return;
-    await onExecuteCommand(`set ${device.name} ${trimmed}`);
-    setCustomSetCmd('');
+    let fullCmd = '';
+    if (rawSetMode || parsedSetSpecs.length === 0) {
+      const trimmed = customSetCmd.trim();
+      if (!trimmed) return;
+      fullCmd = `set ${device.name} ${trimmed}`;
+    } else {
+      if (!selectedSetCmd) return;
+      const arg = selectedSetSpec?.kind === 'noArg' ? '' : setArgVal.trim();
+      fullCmd = arg ? `set ${device.name} ${selectedSetCmd} ${arg}` : `set ${device.name} ${selectedSetCmd}`;
+    }
+    const res = await onExecuteCommand(fullCmd);
+    setSetFeedback(
+      res.ok
+        ? `${fullCmd} → ${res.data.trim() || 'OK'}`
+        : `Fehler: ${res.errorMessage || 'set-Befehl fehlgeschlagen'}`
+    );
+    if (rawSetMode && res.ok) setCustomSetCmd('');
   };
 
   const statusTextColor =
@@ -185,7 +362,7 @@ export const DeviceDetailSheet: React.FC<DeviceDetailSheetProps> = ({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="flex max-h-[92vh] lg:max-h-full w-full lg:max-w-xl flex-col overflow-hidden rounded-t-3xl lg:rounded-none lg:rounded-l-3xl border-t lg:border-t-0 lg:border-l theme-surface shadow-2xl">
+      <div className="flex max-h-[92vh] lg:max-h-full w-full lg:max-w-2xl flex-col overflow-hidden rounded-t-3xl lg:rounded-none lg:rounded-l-3xl border-t lg:border-t-0 lg:border-l theme-surface shadow-2xl">
         {/* Mobile drag handle */}
         <div className="mx-auto mt-3 h-1.5 w-10 rounded-full bg-slate-300 dark:bg-slate-700 lg:hidden" />
 
@@ -273,19 +450,20 @@ export const DeviceDetailSheet: React.FC<DeviceDetailSheetProps> = ({
 
         {/* Segmented Tab Control */}
         <div className="px-5 pt-3">
-          <div className="grid grid-cols-3 gap-1 rounded-2xl theme-surface-alt p-1">
+          <div className="grid grid-cols-4 gap-1 rounded-2xl theme-surface-alt p-1">
             {(
               [
                 {id: 'control', label: 'Steuerung'},
                 {id: 'readings', label: `Readings (${Object.keys(device.readings).length})`},
                 {id: 'attributes', label: `Attribute (${Object.keys(device.attributes).length})`},
+                {id: 'admin', label: 'FHEM Admin'},
               ] as const
             ).map((tab) => (
               <button
                 key={tab.id}
                 type="button"
                 onClick={() => setActiveTab(tab.id)}
-                className={`min-h-[40px] rounded-xl px-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                className={`min-h-[40px] rounded-xl px-1.5 text-[11px] sm:text-xs font-semibold transition-colors whitespace-nowrap truncate ${
                   activeTab === tab.id
                     ? 'bg-[var(--m3-surface)] text-slate-900 shadow-xs dark:text-slate-100'
                     : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
@@ -609,27 +787,114 @@ export const DeviceDetailSheet: React.FC<DeviceDetailSheetProps> = ({
                 </div>
               )}
 
-              {/* Custom FHEM set command */}
-              <form onSubmit={handleCustomSet} className="space-y-2">
-                <label className="block text-xs font-medium text-slate-500 dark:text-slate-400">
-                  Direkter set-Befehl
-                </label>
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    value={customSetCmd}
-                    onChange={(e) => setCustomSetCmd(e.target.value)}
-                    placeholder={`z. B. ${device.possibleSets.split(' ')[0] || 'on'}`}
-                    className="min-h-[44px] flex-1 rounded-xl border theme-border bg-white px-3.5 font-mono text-xs text-slate-900 focus:border-[var(--accent-ring)] focus:outline-none dark:bg-[var(--m3-canvas)] dark:text-slate-100"
-                  />
-                  <button
-                    type="submit"
-                    className="flex min-h-[44px] items-center gap-1.5 rounded-xl theme-btn-primary px-4 text-xs font-semibold transition-colors whitespace-nowrap"
-                  >
-                    <Send className="h-3.5 w-3.5" />
-                    Senden
-                  </button>
+              {/* FHEMWEB-style `set <device>` command selector */}
+              <form onSubmit={handleFhemSetSubmit} className="rounded-2xl border theme-border p-4 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    FHEM set-Befehl (<span className="font-mono">set {device.name}</span>)
+                  </label>
+                  {parsedSetSpecs.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setRawSetMode((v) => !v)}
+                      className="text-[11px] font-semibold theme-text hover:underline"
+                    >
+                      {rawSetMode ? 'Auswahl-Liste nutzen' : 'Freitext eingeben'}
+                    </button>
+                  )}
                 </div>
+
+                {!rawSetMode && parsedSetSpecs.length > 0 ? (
+                  <div className="space-y-2">
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <select
+                        value={selectedSetCmd}
+                        onChange={(e) => handleSelectSetCmd(e.target.value)}
+                        aria-label="FHEM set Befehl wählen"
+                        className="min-h-[42px] sm:w-48 rounded-xl border theme-border bg-white px-3 font-mono text-xs text-slate-900 focus:border-[var(--accent-ring)] focus:outline-none dark:bg-[var(--m3-canvas)] dark:text-slate-100"
+                      >
+                        {parsedSetSpecs.map((spec) => (
+                          <option key={spec.name} value={spec.name}>
+                            {spec.name}
+                          </option>
+                        ))}
+                      </select>
+
+                      {selectedSetSpec?.kind === 'select' && selectedSetSpec.options ? (
+                        <select
+                          value={setArgVal}
+                          onChange={(e) => setSetArgVal(e.target.value)}
+                          aria-label="Argument wählen"
+                          className="min-h-[42px] flex-1 rounded-xl border theme-border bg-white px-3 font-mono text-xs text-slate-900 focus:border-[var(--accent-ring)] focus:outline-none dark:bg-[var(--m3-canvas)] dark:text-slate-100"
+                        >
+                          {selectedSetSpec.options.map((opt) => (
+                            <option key={opt} value={opt}>
+                              {opt}
+                            </option>
+                          ))}
+                        </select>
+                      ) : selectedSetSpec?.kind === 'slider' && selectedSetSpec.slider ? (
+                        <div className="flex flex-1 items-center gap-2.5 rounded-xl border theme-border bg-white px-3 dark:bg-[var(--m3-canvas)]">
+                          <input
+                            type="range"
+                            min={selectedSetSpec.slider.min}
+                            max={selectedSetSpec.slider.max}
+                            step={selectedSetSpec.slider.step}
+                            value={Number(setArgVal) || selectedSetSpec.slider.min}
+                            onChange={(e) => setSetArgVal(e.target.value)}
+                            className="flex-1 accent-[var(--accent-primary)]"
+                          />
+                          <span className="font-mono text-xs font-semibold tabular-nums text-slate-800 dark:text-slate-200 min-w-[38px] text-right">
+                            {setArgVal || selectedSetSpec.slider.min}
+                          </span>
+                        </div>
+                      ) : selectedSetSpec?.kind === 'noArg' ? (
+                        <div className="flex min-h-[42px] flex-1 items-center rounded-xl theme-surface-alt px-3 text-[11px] text-slate-500 dark:text-slate-400">
+                          Kein Parameter erforderlich (<span className="ml-1 font-mono">noArg</span>)
+                        </div>
+                      ) : (
+                        <input
+                          type="text"
+                          value={setArgVal}
+                          onChange={(e) => setSetArgVal(e.target.value)}
+                          placeholder="Parameter (optional)"
+                          className="min-h-[42px] flex-1 rounded-xl border theme-border bg-white px-3 font-mono text-xs text-slate-900 focus:border-[var(--accent-ring)] focus:outline-none dark:bg-[var(--m3-canvas)] dark:text-slate-100"
+                        />
+                      )}
+
+                      <button
+                        type="submit"
+                        className="flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl theme-btn-primary px-4 text-xs font-semibold transition-colors whitespace-nowrap"
+                      >
+                        <Send className="h-3.5 w-3.5" />
+                        set
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={customSetCmd}
+                      onChange={(e) => setCustomSetCmd(e.target.value)}
+                      placeholder={`z. B. ${device.possibleSets.split(' ')[0] || 'on'}`}
+                      className="min-h-[44px] flex-1 rounded-xl border theme-border bg-white px-3.5 font-mono text-xs text-slate-900 focus:border-[var(--accent-ring)] focus:outline-none dark:bg-[var(--m3-canvas)] dark:text-slate-100"
+                    />
+                    <button
+                      type="submit"
+                      className="flex min-h-[44px] items-center gap-1.5 rounded-xl theme-btn-primary px-4 text-xs font-semibold transition-colors whitespace-nowrap"
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                      Senden
+                    </button>
+                  </div>
+                )}
+
+                {setFeedback && (
+                  <div className="rounded-xl theme-tonal px-3 py-2 font-mono text-[11px] break-all">
+                    {setFeedback}
+                  </div>
+                )}
               </form>
 
               {/* Device Info & Definition */}
@@ -648,14 +913,22 @@ export const DeviceDetailSheet: React.FC<DeviceDetailSheetProps> = ({
                   <span className="text-slate-500 dark:text-slate-400">Letzte Änderung</span>
                   <span className="font-mono tabular-nums text-slate-900 dark:text-slate-100">{device.stateTime || '—'}</span>
                 </div>
-                {device.def && (
-                  <div className="pt-2 border-t border-slate-100 dark:border-[#1F2734]">
-                    <div className="text-slate-500 dark:text-slate-400 mb-1">Definition (DEF)</div>
-                    <code className="block break-all rounded-xl bg-slate-100 p-2.5 font-mono text-[11px] text-slate-800 dark:bg-[#0E1116] dark:text-slate-200">
-                      {device.def}
-                    </code>
+                <div className="pt-2 border-t border-slate-100 dark:border-[#1F2734]">
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <span className="text-slate-500 dark:text-slate-400">Definition (DEF)</span>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('admin')}
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold theme-text hover:underline"
+                    >
+                      <Pencil className="h-3 w-3" />
+                      DEF bearbeiten →
+                    </button>
                   </div>
-                )}
+                  <code className="block whitespace-pre-wrap break-all rounded-xl bg-slate-100 p-2.5 font-mono text-[11px] text-slate-800 dark:bg-[#0E1116] dark:text-slate-200">
+                    {device.def || '(kein DEF gesetzt)'}
+                  </code>
+                </div>
               </div>
             </>
           )}
@@ -742,22 +1015,105 @@ export const DeviceDetailSheet: React.FC<DeviceDetailSheetProps> = ({
                 </div>
               </div>
 
+              {/* FHEMWEB `get <device>` bar */}
+              {parsedGetSpecs.length > 0 && (
+                <div className="rounded-2xl border theme-border p-3.5 space-y-2">
+                  <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    FHEM get-Abfrage (<span className="font-mono">get {device.name}</span>)
+                  </div>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <select
+                      value={selectedGetCmd}
+                      onChange={(e) => setSelectedGetCmd(e.target.value)}
+                      aria-label="FHEM get Befehl wählen"
+                      className="min-h-[40px] sm:w-48 rounded-xl border theme-border bg-white px-3 font-mono text-xs text-slate-900 focus:border-[var(--accent-ring)] focus:outline-none dark:bg-[var(--m3-canvas)] dark:text-slate-100"
+                    >
+                      {parsedGetSpecs.map((g) => (
+                        <option key={g.name} value={g.name}>
+                          {g.name}
+                        </option>
+                      ))}
+                    </select>
+                    {selectedGetSpec?.kind !== 'noArg' && (
+                      <input
+                        type="text"
+                        value={getArgVal}
+                        onChange={(e) => setGetArgVal(e.target.value)}
+                        placeholder="Argument (optional)"
+                        className="min-h-[40px] flex-1 rounded-xl border theme-border bg-white px-3 font-mono text-xs text-slate-900 focus:border-[var(--accent-ring)] focus:outline-none dark:bg-[var(--m3-canvas)] dark:text-slate-100"
+                      />
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (selectedGetCmd) void handleGetReading(selectedGetCmd, getArgVal);
+                      }}
+                      className="min-h-[40px] rounded-xl theme-btn-primary px-4 text-xs font-semibold whitespace-nowrap"
+                    >
+                      get ausführen
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {getResultBanner && (
-                <div className="rounded-xl theme-tonal px-3.5 py-2.5 font-mono text-xs">
+                <div className="rounded-xl theme-tonal px-3.5 py-2.5 font-mono text-xs whitespace-pre-wrap break-all">
                   {getResultBanner}
                 </div>
               )}
 
-              {/* Search Readings */}
-              <div>
+              {/* Search Readings + setreading toggle */}
+              <div className="flex gap-2">
                 <input
                   type="text"
                   value={readingFilter}
                   onChange={(e) => setReadingFilter(e.target.value)}
                   placeholder="Readings filtern..."
-                  className="min-h-[44px] w-full rounded-xl border border-slate-300 bg-white px-3.5 text-sm text-slate-900 focus:border-blue-500 focus:outline-none dark:border-[#2A3444] dark:bg-[#0E1116] dark:text-slate-100"
+                  className="min-h-[44px] flex-1 rounded-xl border theme-border bg-white px-3.5 text-sm text-slate-900 focus:border-[var(--accent-ring)] focus:outline-none dark:bg-[var(--m3-canvas)] dark:text-slate-100"
                 />
+                <button
+                  type="button"
+                  onClick={() => setShowSetReadingForm((v) => !v)}
+                  className="flex min-h-[44px] items-center gap-1.5 rounded-xl theme-surface-alt px-3.5 text-xs font-semibold text-slate-700 hover:opacity-85 dark:text-slate-200 whitespace-nowrap"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  setreading
+                </button>
               </div>
+
+              {showSetReadingForm && (
+                <form
+                  onSubmit={handleSetReading}
+                  className="rounded-2xl border theme-border p-3.5 space-y-2.5"
+                >
+                  <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    Reading manuell setzen (<span className="font-mono">setreading {device.name}</span>)
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      value={newReadingKey}
+                      onChange={(e) => setNewReadingKey(e.target.value)}
+                      placeholder="Reading-Name"
+                      className="min-h-[40px] rounded-xl border theme-border bg-white px-3 font-mono text-xs text-slate-900 focus:border-[var(--accent-ring)] focus:outline-none dark:bg-[var(--m3-canvas)] dark:text-slate-100"
+                    />
+                    <input
+                      type="text"
+                      value={newReadingVal}
+                      onChange={(e) => setNewReadingVal(e.target.value)}
+                      placeholder="Wert"
+                      className="min-h-[40px] rounded-xl border theme-border bg-white px-3 font-mono text-xs text-slate-900 focus:border-[var(--accent-ring)] focus:outline-none dark:bg-[var(--m3-canvas)] dark:text-slate-100"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={!newReadingKey.trim() || !newReadingVal.trim()}
+                    className="min-h-[38px] w-full rounded-xl theme-btn-primary text-xs font-semibold disabled:opacity-50"
+                  >
+                    setreading ausführen
+                  </button>
+                </form>
+              )}
 
               {/* Readings Table */}
               <div className="overflow-hidden rounded-2xl border border-slate-200/80 divide-y divide-slate-100 dark:border-[#242D3B] dark:divide-[#1F2734]">
@@ -795,7 +1151,7 @@ export const DeviceDetailSheet: React.FC<DeviceDetailSheetProps> = ({
                           </div>
                         </div>
                       )}
-                      <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="flex items-center gap-1 shrink-0">
                         <span className="max-w-[140px] truncate font-mono text-xs font-medium tabular-nums text-slate-900 dark:text-slate-100">
                           {reading.Value}
                         </span>
@@ -805,7 +1161,7 @@ export const DeviceDetailSheet: React.FC<DeviceDetailSheetProps> = ({
                             onClick={() => onOpenChart?.(device.name, rKey)}
                             title={`Verlaufsdiagramm für ${rKey} öffnen`}
                             aria-label={`Diagramm für ${rKey} öffnen`}
-                            className="flex h-9 w-9 items-center justify-center rounded-lg theme-text hover:bg-slate-100 dark:hover:bg-[#1B222D]"
+                            className="flex h-8 w-8 items-center justify-center rounded-lg theme-text hover:bg-slate-100 dark:hover:bg-[#1B222D]"
                           >
                             <LineChart className="h-3.5 w-3.5" />
                           </button>
@@ -815,9 +1171,18 @@ export const DeviceDetailSheet: React.FC<DeviceDetailSheetProps> = ({
                           onClick={() => handleGetReading(rKey)}
                           title={`get ${device.name} ${rKey}`}
                           aria-label={`Reading ${rKey} neu abfragen`}
-                          className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-blue-600 dark:hover:bg-[#1B222D] dark:hover:text-blue-400"
+                          className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 hover:text-blue-600 dark:hover:bg-[#1B222D] dark:hover:text-blue-400"
                         >
                           <RefreshCw className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteReading(rKey)}
+                          title={`deletereading ${device.name} ${rKey}`}
+                          aria-label={`Reading ${rKey} löschen`}
+                          className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-red-500/12 hover:text-red-600 dark:hover:text-red-400"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
                         </button>
                       </div>
                     </div>
@@ -829,135 +1194,348 @@ export const DeviceDetailSheet: React.FC<DeviceDetailSheetProps> = ({
 
           {activeTab === 'attributes' && (
             <>
-              {/* Add or Update Attribute Form */}
-              <div className="rounded-2xl border border-slate-200/80 p-4 space-y-3 dark:border-[#242D3B]">
-                <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-                  Attribut setzen (attr {device.name})
+              {/* Full FHEMWEB Attribute Workbench (all PossibleAttrs + global FHEM attrs) */}
+              <div className="rounded-2xl border theme-border p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      Attribut setzen (<span className="font-mono">attr {device.name}</span>)
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {allAvailableAttrs.length} verfügbare FHEM-Attribute für {device.type} (inkl. globaler &amp; Modul-Attribute)
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCustomAttrMode((v) => !v);
+                      setAttrUseFreeText(false);
+                    }}
+                    className="text-[11px] font-semibold theme-text hover:underline"
+                  >
+                    {customAttrMode ? 'Aus FHEM-Liste wählen' : 'Eigenes Attribut / userattr'}
+                  </button>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+
+                {!customAttrMode ? (
+                  <div className="space-y-2">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        value={attrFilter}
+                        onChange={(e) => setAttrFilter(e.target.value)}
+                        placeholder="Attribute filtern (z. B. event, DbLog, icon)..."
+                        className="min-h-[40px] rounded-xl border theme-border bg-white px-3 text-xs text-slate-900 focus:border-[var(--accent-ring)] focus:outline-none dark:bg-[var(--m3-canvas)] dark:text-slate-100"
+                      />
+                      <select
+                        value={
+                          filteredAvailableAttrs.some((a) => a.name === newAttrKey)
+                            ? newAttrKey
+                            : filteredAvailableAttrs[0]?.name || ''
+                        }
+                        onChange={(e) => handleSelectAttrKey(e.target.value)}
+                        aria-label="FHEM Attribut wählen"
+                        className="min-h-[40px] rounded-xl border theme-border bg-white px-3 font-mono text-xs text-slate-900 focus:border-[var(--accent-ring)] focus:outline-none dark:bg-[var(--m3-canvas)] dark:text-slate-100"
+                      >
+                        {filteredAvailableAttrs.map((item) => (
+                          <option key={item.name} value={item.name}>
+                            {item.name}
+                            {device.attributes[item.name] !== undefined ? ' ✓' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                ) : (
                   <input
                     type="text"
-                    list="fhem-common-attrs"
                     value={newAttrKey}
                     onChange={(e) => setNewAttrKey(e.target.value)}
-                    placeholder="Attribut (z. B. room, alias, webCmd)"
-                    className="min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 font-mono text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-[#2A3444] dark:bg-[#0E1116] dark:text-slate-100"
+                    placeholder="Beliebiger Attributname (z. B. userattr, myCustomAttr)"
+                    className="min-h-[40px] w-full rounded-xl border theme-border bg-white px-3 font-mono text-xs text-slate-900 focus:border-[var(--accent-ring)] focus:outline-none dark:bg-[var(--m3-canvas)] dark:text-slate-100"
                   />
-                  <datalist id="fhem-common-attrs">
-                    <option value="alias" />
-                    <option value="room" />
-                    <option value="webCmd" />
-                    <option value="group" />
-                    <option value="icon" />
-                    <option value="comment" />
-                    <option value="disable" />
-                  </datalist>
-                  <input
-                    type="text"
-                    value={newAttrVal}
-                    onChange={(e) => setNewAttrVal(e.target.value)}
-                    placeholder="Wert"
-                    className="min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-xs text-slate-900 focus:border-blue-500 focus:outline-none dark:border-[#2A3444] dark:bg-[#0E1116] dark:text-slate-100"
-                  />
+                )}
+
+                {/* Smart Value Widget based on FHEM spec */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                      Wert für <span className="font-mono font-semibold text-slate-700 dark:text-slate-200">{newAttrKey || '…'}</span>
+                      {selectedAttrSpec && selectedAttrSpec.kind !== 'text' && (
+                        <span className="ml-1.5 font-mono text-[10px] opacity-75">({selectedAttrSpec.kind})</span>
+                      )}
+                    </label>
+                    {selectedAttrSpec?.kind === 'select' && (
+                      <button
+                        type="button"
+                        onClick={() => setAttrUseFreeText((v) => !v)}
+                        className="text-[11px] font-semibold theme-text hover:underline"
+                      >
+                        {attrUseFreeText ? 'Auswahl-Dropdown' : 'Freitext'}
+                      </button>
+                    )}
+                  </div>
+
+                  {!customAttrMode && !attrUseFreeText && selectedAttrSpec?.kind === 'select' && selectedAttrSpec.options ? (
+                    <select
+                      value={newAttrVal}
+                      onChange={(e) => setNewAttrVal(e.target.value)}
+                      className="min-h-[42px] w-full rounded-xl border theme-border bg-white px-3 font-mono text-xs text-slate-900 focus:border-[var(--accent-ring)] focus:outline-none dark:bg-[var(--m3-canvas)] dark:text-slate-100"
+                    >
+                      {selectedAttrSpec.options.map((opt) => (
+                        <option key={opt} value={opt}>
+                          {opt}
+                        </option>
+                      ))}
+                    </select>
+                  ) : selectedAttrSpec?.kind === 'textarea' || newAttrVal.includes('\n') ? (
+                    <textarea
+                      rows={4}
+                      value={newAttrVal}
+                      onChange={(e) => setNewAttrVal(e.target.value)}
+                      placeholder="Mehrzeiliger Wert (z. B. userReadings, eventMap, devStateIcon, comment)..."
+                      spellCheck={false}
+                      className="w-full rounded-xl border theme-border bg-white p-3 font-mono text-xs leading-relaxed text-slate-900 focus:border-[var(--accent-ring)] focus:outline-none dark:bg-[var(--m3-canvas)] dark:text-slate-100"
+                    />
+                  ) : selectedAttrSpec?.kind === 'slider' && selectedAttrSpec.slider ? (
+                    <div className="flex items-center gap-3 rounded-xl border theme-border bg-white px-3 py-2 dark:bg-[var(--m3-canvas)]">
+                      <input
+                        type="range"
+                        min={selectedAttrSpec.slider.min}
+                        max={selectedAttrSpec.slider.max}
+                        step={selectedAttrSpec.slider.step}
+                        value={Number(newAttrVal) || selectedAttrSpec.slider.min}
+                        onChange={(e) => setNewAttrVal(e.target.value)}
+                        className="flex-1 accent-[var(--accent-primary)]"
+                      />
+                      <input
+                        type="text"
+                        value={newAttrVal}
+                        onChange={(e) => setNewAttrVal(e.target.value)}
+                        className="w-20 rounded-lg border theme-border bg-transparent px-2 py-1 text-right font-mono text-xs"
+                      />
+                    </div>
+                  ) : (
+                    <input
+                      type="text"
+                      value={newAttrVal}
+                      onChange={(e) => setNewAttrVal(e.target.value)}
+                      placeholder="Wert eingeben..."
+                      className="min-h-[42px] w-full rounded-xl border theme-border bg-white px-3 font-mono text-xs text-slate-900 focus:border-[var(--accent-ring)] focus:outline-none dark:bg-[var(--m3-canvas)] dark:text-slate-100"
+                    />
+                  )}
                 </div>
+
+                {/* Live attr command preview */}
+                {newAttrKey.trim() && (
+                  <div className="rounded-xl bg-slate-100/90 px-3 py-1.5 font-mono text-[11px] text-slate-600 break-all dark:bg-white/[0.04] dark:text-slate-300">
+                    attr {device.name} {newAttrKey.trim()} {newAttrVal.trim() || '<wert>'}
+                  </div>
+                )}
+
                 <button
                   type="button"
                   onClick={() => handleSaveAttr(newAttrKey, newAttrVal)}
                   disabled={!newAttrKey.trim() || !newAttrVal.trim()}
-                  className="min-h-[44px] w-full rounded-xl theme-btn-primary text-xs font-semibold transition-colors disabled:opacity-50"
+                  className="min-h-[42px] w-full rounded-xl theme-btn-primary text-xs font-semibold transition-colors disabled:opacity-50"
                 >
-                  Attribut anwenden
+                  attr anwenden
                 </button>
+
+                {attrFeedback && (
+                  <div className="rounded-xl theme-tonal px-3 py-2 font-mono text-[11px] break-all">
+                    {attrFeedback}
+                  </div>
+                )}
               </div>
 
               {/* Existing Attributes List */}
               <div className="overflow-hidden rounded-2xl border theme-border divide-y divide-slate-100 dark:divide-white/[0.06]">
-                {Object.entries(device.attributes).map(([aKey, aVal]) => {
-                  const isEditing = editingAttrKey === aKey;
-                  return (
-                    <div key={aKey} className="px-3.5 py-3">
-                      {isEditing ? (
-                        <div className="space-y-2">
-                          <div className="font-mono text-xs font-semibold theme-text">
-                            {aKey}
+                {Object.entries(device.attributes)
+                  .sort(([a], [b]) => a.localeCompare(b, 'en'))
+                  .map(([aKey, aVal]) => {
+                    const isEditing = editingAttrKey === aKey;
+                    const editSpec = attrSpecByName.get(aKey);
+                    const isMultiline = editSpec?.kind === 'textarea' || editingAttrVal.includes('\n') || aVal.includes('\n');
+                    return (
+                      <div key={aKey} className="px-3.5 py-3">
+                        {isEditing ? (
+                          <div className="space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-mono text-xs font-semibold theme-text">{aKey}</span>
+                              <span className="font-mono text-[10px] text-slate-400">attr {device.name} {aKey}</span>
+                            </div>
+                            {editSpec?.kind === 'select' && editSpec.options && editSpec.options.includes(editingAttrVal) ? (
+                              <div className="flex gap-2">
+                                <select
+                                  value={editingAttrVal}
+                                  onChange={(e) => setEditingAttrVal(e.target.value)}
+                                  className="min-h-[40px] flex-1 rounded-xl border border-[var(--accent-ring)] bg-white px-3 font-mono text-xs text-slate-900 focus:outline-none dark:bg-[var(--m3-canvas)] dark:text-slate-100"
+                                >
+                                  {editSpec.options.map((opt) => (
+                                    <option key={opt} value={opt}>
+                                      {opt}
+                                    </option>
+                                  ))}
+                                </select>
+                                <button
+                                  type="button"
+                                  onClick={() => handleSaveAttr(aKey, editingAttrVal)}
+                                  aria-label="Speichern"
+                                  className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-600 text-white"
+                                >
+                                  <Check className="h-4 w-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingAttrKey(null)}
+                                  aria-label="Abbrechen"
+                                  className="flex h-10 w-10 items-center justify-center rounded-xl bg-slate-100 text-slate-600 dark:bg-[#1B222D] dark:text-slate-300"
+                                >
+                                  <X className="h-4 w-4" />
+                                </button>
+                              </div>
+                            ) : isMultiline ? (
+                              <div className="space-y-2">
+                                <textarea
+                                  rows={Math.min(8, Math.max(3, (editingAttrVal.match(/\n/g)?.length ?? 0) + 2))}
+                                  value={editingAttrVal}
+                                  onChange={(e) => setEditingAttrVal(e.target.value)}
+                                  spellCheck={false}
+                                  className="w-full rounded-xl border border-[var(--accent-ring)] bg-white p-2.5 font-mono text-xs text-slate-900 focus:outline-none dark:bg-[var(--m3-canvas)] dark:text-slate-100"
+                                />
+                                <div className="flex justify-end gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingAttrKey(null)}
+                                    className="min-h-[36px] rounded-xl bg-slate-100 px-3 text-xs font-semibold text-slate-600 dark:bg-[#1B222D] dark:text-slate-300"
+                                  >
+                                    Abbrechen
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSaveAttr(aKey, editingAttrVal)}
+                                    className="flex min-h-[36px] items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 text-xs font-semibold text-white"
+                                  >
+                                    <Check className="h-3.5 w-3.5" />
+                                    Speichern
+                                  </button>
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="flex gap-2">
+                                <input
+                                  type="text"
+                                  value={editingAttrVal}
+                                  onChange={(e) => setEditingAttrVal(e.target.value)}
+                                  className="min-h-[40px] flex-1 rounded-xl border border-[var(--accent-ring)] bg-white px-3 font-mono text-xs text-slate-900 focus:outline-none dark:bg-[var(--m3-canvas)] dark:text-slate-100"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => handleSaveAttr(aKey, editingAttrVal)}
+                                  aria-label="Speichern"
+                                  className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-600 text-white"
+                                >
+                                  <Check className="h-4 w-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingAttrKey(null)}
+                                  aria-label="Abbrechen"
+                                  className="flex h-10 w-10 items-center justify-center rounded-xl bg-slate-100 text-slate-600 dark:bg-[#1B222D] dark:text-slate-300"
+                                >
+                                  <X className="h-4 w-4" />
+                                </button>
+                              </div>
+                            )}
                           </div>
-                          <div className="flex gap-2">
-                            <input
-                              type="text"
-                              value={editingAttrVal}
-                              onChange={(e) => setEditingAttrVal(e.target.value)}
-                              className="min-h-[40px] flex-1 rounded-xl border border-[var(--accent-ring)] bg-white px-3 text-xs text-slate-900 focus:outline-none dark:bg-[var(--m3-canvas)] dark:text-slate-100"
-                            />
+                        ) : (
+                          <div className="flex items-start justify-between gap-3">
                             <button
                               type="button"
-                              onClick={() => handleSaveAttr(aKey, editingAttrVal)}
-                              aria-label="Speichern"
-                              className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-600 text-white"
+                              onClick={() => {
+                                setEditingAttrKey(aKey);
+                                setEditingAttrVal(aVal);
+                              }}
+                              className="min-w-0 flex-1 text-left"
+                              title="Zum Bearbeiten klicken"
                             >
-                              <Check className="h-4 w-4" />
+                              <div className="font-mono text-xs font-semibold text-slate-700 dark:text-slate-300">
+                                {aKey}
+                              </div>
+                              <div className="mt-0.5 whitespace-pre-wrap break-all font-mono text-xs text-slate-900 dark:text-slate-100">
+                                {aVal}
+                              </div>
                             </button>
                             <button
                               type="button"
-                              onClick={() => setEditingAttrKey(null)}
-                              aria-label="Abbrechen"
-                              className="flex h-10 w-10 items-center justify-center rounded-xl bg-slate-100 text-slate-600 dark:bg-[#1B222D] dark:text-slate-300"
+                              onClick={() => handleDeleteAttr(aKey)}
+                              title={`deleteattr ${device.name} ${aKey}`}
+                              aria-label={`Attribut ${aKey} löschen`}
+                              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-red-500/12 hover:text-red-600 dark:hover:text-red-400"
                             >
-                              <X className="h-4 w-4" />
+                              <Trash2 className="h-3.5 w-3.5" />
                             </button>
                           </div>
-                        </div>
-                      ) : (
-                        <div className="flex items-center justify-between gap-3">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditingAttrKey(aKey);
-                              setEditingAttrVal(aVal);
-                            }}
-                            className="min-w-0 flex-1 text-left"
-                          >
-                            <div className="font-mono text-xs font-semibold text-slate-700 dark:text-slate-300">
-                              {aKey}
-                            </div>
-                            <div className="mt-0.5 truncate text-xs text-slate-900 dark:text-slate-100">
-                              {aVal}
-                            </div>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteAttr(aKey)}
-                            aria-label={`Attribut ${aKey} löschen`}
-                            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-red-500/12 hover:text-red-600 dark:hover:text-red-400"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
+                        )}
+                      </div>
+                    );
+                  })}
               </div>
             </>
+          )}
+
+          {activeTab === 'admin' && (
+            <DeviceFhemAdminPanel
+              device={device}
+              unsavedChanges={unsavedChanges}
+              onExecuteCommand={onExecuteCommand}
+              onSelectDeviceName={onSelectDeviceName}
+              onSaveConfig={onSaveConfig}
+            />
           )}
         </div>
 
         {/* Footer Admin Bar */}
-        <div className="flex items-center justify-between border-t border-slate-200/80 px-5 py-3 dark:border-[#242D3B]">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200/80 px-5 py-3 dark:border-[#242D3B]">
           <button
             type="button"
             onClick={() => onRequestDeleteDevice(device)}
-            className="flex min-h-[44px] items-center gap-2 rounded-xl px-3 text-xs font-semibold text-red-600 hover:bg-red-500/10 dark:text-red-400"
+            className="flex min-h-[42px] items-center gap-2 rounded-xl px-3 text-xs font-semibold text-red-600 hover:bg-red-500/10 dark:text-red-400"
           >
             <Trash2 className="h-4 w-4" />
-            Gerät löschen (delete)
+            Löschen (delete)
           </button>
-          <button
-            type="button"
-            onClick={onClose}
-            className="min-h-[44px] rounded-xl bg-slate-100 px-5 text-xs font-semibold text-slate-700 hover:bg-slate-200 dark:bg-[#1B222D] dark:text-slate-200"
-          >
-            Fertig
-          </button>
+
+          <div className="flex items-center gap-2">
+            {onSaveConfig && unsavedChanges && (
+              <button
+                type="button"
+                onClick={onSaveConfig}
+                className="flex min-h-[42px] items-center gap-1.5 rounded-xl bg-amber-500 px-3.5 text-xs font-semibold text-white hover:bg-amber-600"
+              >
+                <Save className="h-3.5 w-3.5" />
+                save (fhem.cfg)
+              </button>
+            )}
+            {activeTab !== 'admin' && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('admin')}
+                className="flex min-h-[42px] items-center gap-1.5 rounded-xl theme-tonal px-3.5 text-xs font-semibold hover:opacity-90"
+              >
+                <Wrench className="h-3.5 w-3.5" />
+                DEF / Admin
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="min-h-[42px] rounded-xl bg-slate-100 px-4 text-xs font-semibold text-slate-700 hover:bg-slate-200 dark:bg-[#1B222D] dark:text-slate-200"
+            >
+              Fertig
+            </button>
+          </div>
         </div>
       </div>
     </div>

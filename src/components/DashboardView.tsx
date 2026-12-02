@@ -24,11 +24,13 @@ import type {
   ConnectionStatus,
   CustomMediaStore,
   DashboardGrouping,
+  DashboardWidgetVisibility,
   FhemConnectionConfig,
   FhemDevice,
   MediaPickerTarget,
   TileSize,
 } from '../types/fhem';
+import {DEFAULT_DASHBOARD_WIDGETS} from '../lib/secureStorage';
 import {resolveDeviceImage, resolveRoomImage} from '../lib/roomVisuals';
 import {DeviceControlCard} from './DeviceControlCard';
 import {ServerHealthCard} from './ServerHealthCard';
@@ -42,6 +44,7 @@ interface DashboardViewProps {
   compactCards: boolean;
   tileSizes: Record<string, TileSize>;
   dashboardGrouping: DashboardGrouping;
+  dashboardWidgets?: DashboardWidgetVisibility;
   showZigbeeMetrics: boolean;
   showVisuals: boolean;
   customMedia: CustomMediaStore;
@@ -61,6 +64,7 @@ interface DashboardViewProps {
   onJumpToRoom: (room: string) => void;
   onJumpToCalendar: () => void;
   onJumpToErrors: () => void;
+  onOpenDashboardSettings?: () => void;
 }
 
 const PRIMARY_ROOMS = ['Wohnzimmer', 'Küche', 'Schlafzimmer', 'Büro', 'Bad', 'Flur', 'Garten', 'Technik'];
@@ -105,6 +109,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   compactCards,
   tileSizes,
   dashboardGrouping,
+  dashboardWidgets,
   showZigbeeMetrics,
   showVisuals,
   customMedia,
@@ -124,7 +129,19 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onJumpToRoom,
   onJumpToCalendar,
   onJumpToErrors,
+  onOpenDashboardSettings,
 }) => {
+  const widgets: DashboardWidgetVisibility = {
+    ...DEFAULT_DASHBOARD_WIDGETS,
+    ...(dashboardWidgets || {}),
+  };
+  const anyWidgetVisible =
+    widgets.showSystemOverview ||
+    widgets.showServerHealth ||
+    widgets.showScenes ||
+    widgets.showRoomsOverview ||
+    (widgets.showFloorplan && showVisuals && Boolean(customMedia.floorplan)) ||
+    widgets.showFavorites;
   const [editMode, setEditMode] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerSearch, setPickerSearch] = useState('');
@@ -294,8 +311,28 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
       )}
 
+      {!anyWidgetVisible && (
+        <div className="rounded-3xl border border-dashed theme-surface p-10 text-center space-y-3">
+          <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+            Alle Dashboard-Bereiche sind aktuell ausgeblendet
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Aktiviere in den Einstellungen unter „Design & Dashboard“, welche Module auf dem Dashboard angezeigt werden sollen.
+          </p>
+          {onOpenDashboardSettings && (
+            <button
+              type="button"
+              onClick={onOpenDashboardSettings}
+              className="min-h-[42px] rounded-xl theme-btn-primary px-4 text-xs font-semibold"
+            >
+              Dashboard-Anzeige konfigurieren
+            </button>
+          )}
+        </div>
+      )}
+
       {/* Home Overview Strip — Dedicated Mobile vs Desktop Layout */}
-      {isMobileView ? (
+      {widgets.showSystemOverview && (isMobileView ? (
         <section aria-label="Systemübersicht" className="grid grid-cols-2 gap-2.5">
           <div className="min-w-0 rounded-2xl border theme-surface p-3.5">
             <div className="flex items-center justify-between gap-1.5">
@@ -487,68 +524,73 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </div>
           </button>
         </section>
-      )}
+      ))}
 
       {/* FHEM Server Health Card (CPU, RAM, Uptime via FHEM ReadingsVal) */}
-      <ServerHealthCard
-        devices={devices}
-        config={config}
-        connectionStatus={connectionStatus}
-        showVisuals={showVisuals}
-        isMobileView={isMobileView}
-        onOpenDetail={onOpenDetail}
-      />
+      {widgets.showServerHealth && (
+        <ServerHealthCard
+          devices={devices}
+          config={config}
+          connectionStatus={connectionStatus}
+          showVisuals={showVisuals}
+          isMobileView={isMobileView}
+          onOpenDetail={onOpenDetail}
+        />
+      )}
 
-      {/* Quick Scenes */}
-      <section aria-label="Schnellszenen">
-        <div className="mb-2 flex items-center justify-between">
-          <h2 className={`font-display font-semibold text-slate-900 dark:text-slate-100 ${isMobileView ? 'text-sm' : 'text-base'}`}>
-            Schnellzugriff & Szenen
-          </h2>
-        </div>
-        {isMobileView ? (
-          <div className="flex gap-2 overflow-x-auto pb-1 snap-x">
-            {quickScenes.map((scene) => {
-              const Icon = scene.icon;
-              return (
-                <button
-                  key={scene.label}
-                  type="button"
-                  onClick={scene.action}
-                  className="flex min-h-[44px] shrink-0 snap-start items-center gap-2 rounded-2xl border theme-surface px-3 py-2 text-left text-xs font-semibold text-slate-800 whitespace-nowrap transition-colors active:scale-[0.98] dark:text-slate-100"
-                >
-                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg theme-tonal">
-                    <Icon className="h-3.5 w-3.5" />
-                  </span>
-                  <span>{scene.label}</span>
-                </button>
-              );
-            })}
+      {/* Optional Quick Scenes (Disabled by default; configurable in Admin/Settings) */}
+      {widgets.showScenes && (
+        <section aria-label="Szenen">
+          <div className="mb-2 flex items-center justify-between">
+            <h2 className={`font-display font-semibold text-slate-900 dark:text-slate-100 ${isMobileView ? 'text-sm' : 'text-base'}`}>
+              Szenen
+            </h2>
           </div>
-        ) : (
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-            {quickScenes.map((scene) => {
-              const Icon = scene.icon;
-              return (
-                <button
-                  key={scene.label}
-                  type="button"
-                  onClick={scene.action}
-                  className="flex min-h-[52px] items-center gap-3 rounded-2xl border theme-surface px-4 py-3 text-left text-sm font-semibold text-slate-800 transition-colors hover:border-[var(--accent-ring)] active:scale-[0.98] dark:text-slate-100"
-                >
-                  <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl theme-tonal">
-                    <Icon className="h-4.5 w-4.5" />
-                  </span>
-                  <span className="truncate">{scene.label}</span>
-                </button>
-              );
-            })}
-          </div>
-        )}
-      </section>
+          {isMobileView ? (
+            <div className="flex gap-2 overflow-x-auto pb-1 snap-x">
+              {quickScenes.map((scene) => {
+                const Icon = scene.icon;
+                return (
+                  <button
+                    key={scene.label}
+                    type="button"
+                    onClick={scene.action}
+                    className="flex min-h-[44px] shrink-0 snap-start items-center gap-2 rounded-2xl border theme-surface px-3 py-2 text-left text-xs font-semibold text-slate-800 whitespace-nowrap transition-colors active:scale-[0.98] dark:text-slate-100"
+                  >
+                    <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg theme-tonal">
+                      <Icon className="h-3.5 w-3.5" />
+                    </span>
+                    <span>{scene.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              {quickScenes.map((scene) => {
+                const Icon = scene.icon;
+                return (
+                  <button
+                    key={scene.label}
+                    type="button"
+                    onClick={scene.action}
+                    className="flex min-h-[52px] items-center gap-3 rounded-2xl border theme-surface px-4 py-3 text-left text-sm font-semibold text-slate-800 transition-colors hover:border-[var(--accent-ring)] active:scale-[0.98] dark:text-slate-100"
+                  >
+                    <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl theme-tonal">
+                      <Icon className="h-4.5 w-4.5" />
+                    </span>
+                    <span className="truncate">{scene.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Primary Rooms Summary */}
-      <section aria-label="Hauptraum-Übersicht">
+      {widgets.showRoomsOverview && (
+        <section aria-label="Hauptraum-Übersicht">
         <div className="mb-2 flex items-center justify-between gap-2">
           <h2 className={`font-display font-semibold text-slate-900 dark:text-slate-100 ${isMobileView ? 'text-sm' : 'text-base'}`}>
             Hauptraum-Übersicht
@@ -678,10 +720,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             );
           })}
         </div>
-      </section>
+        </section>
+      )}
 
       {/* Optional User-Uploaded Floorplan / House Visual Banner */}
-      {showVisuals && customMedia.floorplan && (
+      {widgets.showFloorplan && showVisuals && customMedia.floorplan && (
         <section aria-label="Haus-Grundriss" className="rounded-3xl border theme-surface overflow-hidden">
           <div className={`relative w-full ${isMobileView ? 'h-44' : 'h-56 sm:h-64'}`}>
             <SmartVisualImage
@@ -709,15 +752,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </section>
       )}
 
-      {/* Customizable Favorite Widgets (EasyTiley + fhemApp appOptions) */}
-      <section aria-label="Favoriten-Kacheln">
-        {isMobileView ? (
-          <div className="mb-3 space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-                  Favoriten ({favoriteDevices.length})
-                </h2>
+      {/* Customizable Quick Access / Favorite Widgets (EasyTiley + fhemApp appOptions) */}
+      {widgets.showFavorites && (
+        <section aria-label="Schnellzugriff">
+          {isMobileView ? (
+            <div className="mb-3 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                    Schnellzugriff ({favoriteDevices.length})
+                  </h2>
                 <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
                   {editMode
                     ? 'Sortieren, gruppieren oder Kachelgröße ändern'
@@ -806,7 +850,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2.5">
             <div>
               <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
-                Favoriten-Kacheln
+                Schnellzugriff (Favoriten)
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {editMode
@@ -1001,7 +1045,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             ))}
           </div>
         )}
-      </section>
+        </section>
+      )}
 
       {/* Favorite Picker Modal */}
       {pickerOpen && (

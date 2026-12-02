@@ -8,21 +8,16 @@ import {
   LayoutDashboard,
   LineChart,
   Menu,
-  Monitor,
-  Moon,
-  Palette,
   Save,
   Settings,
-  Smartphone,
+  ShieldAlert,
   Sparkles,
-  Sun,
   User,
   Wifi,
   WifiOff,
   X,
 } from 'lucide-react';
-import type {ActiveTab, ColorThemeId, ConnectionStatus, UserAccount, ViewMode} from '../types/fhem';
-import {COLOR_THEMES} from '../lib/themes';
+import type {ActiveTab, ConnectionStatus, UserAccount} from '../types/fhem';
 import {useOnlineStatus} from '../hooks/usePWAInstall';
 
 interface MobileBottomNavProps {
@@ -31,17 +26,11 @@ interface MobileBottomNavProps {
   currentUser: UserAccount | null;
   errorCount: number;
   scheduleCount: number;
-  theme: 'dark' | 'light';
-  colorTheme: ColorThemeId;
-  viewMode: ViewMode;
   menuOpen: boolean;
   onSetMenuOpen: (open: boolean) => void;
   onSelectTab: (tab: ActiveTab) => void;
-  onToggleTheme: () => void;
-  onOpenThemePicker: () => void;
   onOpenSaveConfig: () => void;
   onOpenAccount: () => void;
-  onChangeViewMode: (mode: ViewMode) => void;
 }
 
 const PRIMARY_MOBILE_TABS: Array<{
@@ -55,7 +44,7 @@ const PRIMARY_MOBILE_TABS: Array<{
   {id: 'charts', label: 'Charts', icon: LineChart},
 ];
 
-const SECONDARY_TABS: ActiveTab[] = ['calendar', 'assistant', 'settings'];
+const SECONDARY_TABS: ActiveTab[] = ['diagnostics', 'calendar', 'assistant', 'settings'];
 
 export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
   activeTab,
@@ -63,17 +52,11 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
   currentUser,
   errorCount,
   scheduleCount,
-  theme,
-  colorTheme,
-  viewMode,
   menuOpen,
   onSetMenuOpen,
   onSelectTab,
-  onToggleTheme,
-  onOpenThemePicker,
   onOpenSaveConfig,
   onOpenAccount,
-  onChangeViewMode,
 }) => {
   const browserOnline = useOnlineStatus();
   const effectiveOnline = browserOnline && status.online;
@@ -111,12 +94,6 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
                   }`}
                 >
                   <Icon className="h-[19px] w-[19px]" />
-                  {item.id === 'devices' && errorCount > 0 && (
-                    <span
-                      className="absolute right-2.5 top-0.5 h-2 w-2 rounded-full bg-red-500"
-                      aria-label={`${errorCount} Fehler`}
-                    />
-                  )}
                 </span>
                 <span
                   className={`text-[10px] leading-none whitespace-nowrap ${
@@ -143,12 +120,17 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
               }`}
             >
               <Menu className="h-[19px] w-[19px]" />
-              {status.unsavedChanges && (
+              {errorCount > 0 ? (
+                <span
+                  className="absolute right-2.5 top-0.5 h-2 w-2 rounded-full bg-red-500"
+                  aria-label={`${errorCount} Fehler`}
+                />
+              ) : status.unsavedChanges ? (
                 <span
                   className="absolute right-2.5 top-0.5 h-2 w-2 rounded-full bg-amber-500"
                   aria-label="Ungespeicherte Änderungen"
                 />
-              )}
+              ) : null}
             </span>
             <span
               className={`text-[10px] leading-none whitespace-nowrap ${
@@ -183,9 +165,9 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
             <div className="flex items-center justify-between border-b theme-border px-5 pb-3 pt-1">
               <div className="flex items-center gap-2.5">
                 <img
-                  src="/icon.svg"
+                  src="/logo.png"
                   alt="FHEM Control Desk"
-                  className="h-7 w-7 rounded-lg"
+                  className="h-7 w-7 rounded-lg object-cover shadow-xs"
                   referrerPolicy="no-referrer"
                 />
                 <span className="font-display text-base font-bold text-slate-900 dark:text-slate-100">
@@ -267,6 +249,30 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
               <div className="grid grid-cols-2 gap-2.5">
                 <button
                   type="button"
+                  onClick={() => navigateFromSheet('diagnostics')}
+                  className={`flex min-h-[68px] flex-col justify-between rounded-2xl border p-3.5 text-left transition-colors ${
+                    activeTab === 'diagnostics'
+                      ? 'border-[var(--accent-ring)] theme-tonal'
+                      : 'theme-border bg-[var(--m3-canvas)]/70'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <ShieldAlert
+                      className={`h-5 w-5 ${errorCount > 0 ? 'text-red-500' : 'theme-text'}`}
+                    />
+                    {errorCount > 0 && (
+                      <span className="rounded-lg bg-red-500/15 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-red-600 dark:text-red-400">
+                        {errorCount}
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    Fehlerbehandlung
+                  </div>
+                </button>
+
+                <button
+                  type="button"
                   onClick={() => navigateFromSheet('calendar')}
                   className={`flex min-h-[68px] flex-col justify-between rounded-2xl border p-3.5 text-left transition-colors ${
                     activeTab === 'calendar'
@@ -311,110 +317,35 @@ export const MobileBottomNav: React.FC<MobileBottomNavProps> = ({
                 >
                   <Settings className="h-5 w-5 theme-text" />
                   <div className="mt-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
-                    Einstellungen
+                    Einstellungen & Design
                   </div>
                 </button>
+              </div>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSetMenuOpen(false);
-                    onOpenThemePicker();
-                  }}
-                  className="flex min-h-[68px] flex-col justify-between rounded-2xl border theme-border bg-[var(--m3-canvas)]/70 p-3.5 text-left transition-colors"
-                >
-                  <div className="flex items-center justify-between">
-                    <Palette className="h-5 w-5 theme-text" />
-                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                      {COLOR_THEMES.find((t) => t.id === colorTheme)?.name}
+              {/* Account Row */}
+              <button
+                type="button"
+                onClick={() => {
+                  onSetMenuOpen(false);
+                  onOpenAccount();
+                }}
+                className="flex min-h-[48px] w-full items-center justify-between rounded-2xl border theme-border bg-[var(--m3-canvas)]/70 px-4 text-left"
+              >
+                <span className="flex min-w-0 items-center gap-2.5">
+                  <User className="h-4 w-4 theme-text shrink-0" />
+                  <span className="min-w-0">
+                    <span className="block truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      {currentUser ? currentUser.displayName : 'Anmelden / Profil'}
                     </span>
-                  </div>
-                  <div className="mt-2 text-xs font-semibold text-slate-900 dark:text-slate-100">
-                    Farbtheme & Design
-                  </div>
-                </button>
-              </div>
-
-              {/* Device View Mode Switcher (Auto / Mobil / Desktop) */}
-              <div className="rounded-2xl border theme-border bg-[var(--m3-canvas)] p-3 space-y-2">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-semibold text-slate-800 dark:text-slate-200">Ansichtsmodus</span>
-                  <span className="text-[11px] text-slate-500 dark:text-slate-400">Geräteabhängig</span>
-                </div>
-                <div className="grid grid-cols-3 gap-1.5 rounded-xl border theme-border bg-[var(--m3-surface)] p-1">
-                  {(
-                    [
-                      {id: 'auto', label: 'Auto', icon: Smartphone},
-                      {id: 'mobile', label: 'Mobil', icon: Smartphone},
-                      {id: 'desktop', label: 'Desktop', icon: Monitor},
-                    ] as const
-                  ).map((opt) => {
-                    const Icon = opt.icon;
-                    const active = viewMode === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => {
-                          onChangeViewMode(opt.id);
-                          if (opt.id === 'desktop') onSetMenuOpen(false);
-                        }}
-                        className={`flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg text-xs font-semibold transition-colors ${
-                          active
-                            ? 'theme-tonal'
-                            : 'text-slate-600 dark:text-slate-400'
-                        }`}
-                      >
-                        <Icon className="h-3.5 w-3.5" />
-                        <span>{opt.label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Quick Theme Toggle + Account Row */}
-              <div className="grid grid-cols-1 gap-2">
-                <button
-                  type="button"
-                  onClick={onToggleTheme}
-                  className="flex min-h-[48px] w-full items-center justify-between rounded-2xl theme-surface-alt px-4 text-xs font-semibold text-slate-800 dark:text-slate-200"
-                >
-                  <span className="flex items-center gap-2.5">
-                    {theme === 'dark' ? (
-                      <Moon className="h-4 w-4 theme-text" />
-                    ) : (
-                      <Sun className="h-4 w-4 text-amber-500" />
-                    )}
-                    <span>{theme === 'dark' ? 'Dunkelmodus aktiv' : 'Heller Modus aktiv'}</span>
-                  </span>
-                  <span className="text-slate-500 dark:text-slate-400">Wechseln</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    onSetMenuOpen(false);
-                    onOpenAccount();
-                  }}
-                  className="flex min-h-[48px] w-full items-center justify-between rounded-2xl border theme-border bg-[var(--m3-canvas)]/70 px-4 text-left"
-                >
-                  <span className="flex min-w-0 items-center gap-2.5">
-                    <User className="h-4 w-4 theme-text shrink-0" />
-                    <span className="min-w-0">
-                      <span className="block truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
-                        {currentUser ? currentUser.displayName : 'Anmelden / Profil'}
+                    {currentUser && (
+                      <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+                        {currentUser.role === 'admin' ? 'Administrator' : 'Benutzer'} · Profil-Sync
                       </span>
-                      {currentUser && (
-                        <span className="block text-[11px] text-slate-500 dark:text-slate-400">
-                          {currentUser.role === 'admin' ? 'Administrator' : 'Benutzer'} · Profil-Sync
-                        </span>
-                      )}
-                    </span>
+                    )}
                   </span>
-                  <ChevronRight className="h-4 w-4 text-slate-400 shrink-0" />
-                </button>
-              </div>
+                </span>
+                <ChevronRight className="h-4 w-4 text-slate-400 shrink-0" />
+              </button>
             </div>
           </div>
         </div>

@@ -18,6 +18,7 @@ export interface FhemReading {
 export interface FhemRawDevice {
   Name: string;
   PossibleSets?: string;
+  PossibleGets?: string;
   PossibleAttrs?: string;
   Internals: Record<string, string>;
   Readings: Record<string, FhemReading>;
@@ -87,6 +88,8 @@ export interface FhemDevice {
   attributes: Record<string, string>;
   internals: Record<string, string>;
   possibleSets: string;
+  possibleGets: string;
+  possibleAttrs: string;
 }
 
 export type ConnectionMode = 'local_instance' | 'remote_server';
@@ -183,6 +186,15 @@ export type TileSize = 'sm' | 'wide';
 export type DashboardGrouping = 'grid' | 'rooms';
 export type ViewMode = 'auto' | 'mobile' | 'desktop';
 
+export interface DashboardWidgetVisibility {
+  showSystemOverview: boolean;
+  showServerHealth: boolean;
+  showScenes: boolean;
+  showRoomsOverview: boolean;
+  showFloorplan: boolean;
+  showFavorites: boolean;
+}
+
 export interface AppPreferences {
   theme: 'dark' | 'light';
   colorTheme: ColorThemeId;
@@ -193,6 +205,7 @@ export interface AppPreferences {
   tileSizes: Record<string, TileSize>;
   dashboardGrouping: DashboardGrouping;
   viewMode?: ViewMode;
+  dashboardWidgets?: DashboardWidgetVisibility;
 }
 
 export interface CustomMediaStore {
@@ -206,7 +219,15 @@ export type MediaPickerTarget =
   | {kind: 'device'; key: string; label: string}
   | {kind: 'floorplan'; key: 'floorplan'; label: string};
 
-export type ActiveTab = 'dashboard' | 'rooms' | 'devices' | 'calendar' | 'charts' | 'assistant' | 'settings';
+export type ActiveTab =
+  | 'dashboard'
+  | 'rooms'
+  | 'devices'
+  | 'diagnostics'
+  | 'calendar'
+  | 'charts'
+  | 'assistant'
+  | 'settings';
 
 export interface ChartTarget {
   deviceName: string;
@@ -386,6 +407,31 @@ export interface TelegramConfigUpdatePayload {
   aiModel?: string;
   aiApiKey?: string;
   clearSavedAiApiKey?: boolean;
+}
+
+export interface AppDbBackupItem {
+  filename: string;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+export interface AppDbStatusSnapshot {
+  engine: 'sqlite';
+  sqliteVersion: string;
+  journalMode: string;
+  filename: string;
+  sizeBytes: number;
+  walSizeBytes: number;
+  counts: {
+    users: number;
+    sessions: number;
+    profiles: number;
+    settings: number;
+    telegramActivity: number;
+  };
+  migratedLegacyFiles: string[];
+  backups: AppDbBackupItem[];
+  lastBackupAt: string | null;
 }
 
 

@@ -1,7 +1,18 @@
-import React, {useState} from 'react';
-import {AlertTriangle, KeyRound, Lock, LogIn, ShieldCheck, UserPlus} from 'lucide-react';
+import React, {useEffect, useState} from 'react';
+import {
+  AlertTriangle,
+  Code2,
+  Download,
+  KeyRound,
+  Lock,
+  LogIn,
+  ShieldCheck,
+  Smartphone,
+  UserPlus,
+} from 'lucide-react';
 import type {AuthStatus, UserAccount} from '../types/fhem';
 import {bootstrapAdminAccount, loginAccount} from '../lib/profileClient';
+import {fetchPublicTlsInfo, type PublicTlsInfo} from '../lib/tlsClient';
 
 interface AuthGateScreenProps {
   authStatus: AuthStatus;
@@ -22,6 +33,23 @@ export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
   const [rememberMe, setRememberMe] = useState(true);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [tlsInfo, setTlsInfo] = useState<PublicTlsInfo | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetchPublicTlsInfo()
+      .then((info) => {
+        if (active && info) {
+          setTlsInfo(info);
+        }
+      })
+      .catch(() => {
+        // Optional helper card; ignore network errors on login screen
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const handleBootstrap = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -70,11 +98,11 @@ export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
       <div className="w-full max-w-md space-y-6">
         {/* Brand Header */}
         <div className="flex flex-col items-center text-center space-y-2.5">
-          <div className="flex h-14 w-14 items-center justify-center rounded-2xl theme-surface border theme-border shadow-md">
+          <div className="flex h-16 w-16 items-center justify-center overflow-hidden rounded-2xl theme-surface border theme-border shadow-md">
             <img
-              src="/icon.svg"
+              src="/logo.png"
               alt="FHEM Control Desk"
-              className="h-10 w-10 rounded-xl"
+              className="h-full w-full object-cover"
               referrerPolicy="no-referrer"
             />
           </div>
@@ -266,6 +294,52 @@ export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
             </form>
           )}
         </div>
+
+        {/* Pre-Login HTTPS Certificate Download Helper for Phones & Self-Built Apps */}
+        {tlsInfo?.available && (
+          <div className="rounded-3xl border theme-border theme-surface p-4 shadow-md space-y-3">
+            <div className="flex items-start gap-2.5">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl theme-tonal">
+                <Smartphone className="h-4 w-4" />
+              </span>
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                  HTTPS-Zertifikat für Handy & eigene App
+                </p>
+                <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                  Falls die Anmeldung in deiner Handy-App am unbekannten Zertifikat scheitert, lade hier das Root-Zertifikat ohne Anmeldung herunter.
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <a
+                href={tlsInfo.downloadPaths.crt}
+                download="fhem-control-desk-ca.crt"
+                className="flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl theme-btn-primary px-3 text-xs font-semibold"
+              >
+                <Download className="h-3.5 w-3.5 shrink-0" />
+                <span>Zertifikat (.crt)</span>
+              </a>
+              <a
+                href={tlsInfo.downloadPaths.mobileconfig}
+                download="fhem-control-desk-ca.mobileconfig"
+                className="flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border theme-border px-3 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-white/[0.06]"
+              >
+                <Smartphone className="h-3.5 w-3.5 shrink-0" />
+                <span>iOS Profil</span>
+              </a>
+              <a
+                href={tlsInfo.downloadPaths.androidXml}
+                download="network_security_config.xml"
+                className="flex min-h-[40px] items-center justify-center gap-1.5 rounded-xl border theme-border px-3 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-white/[0.06]"
+              >
+                <Code2 className="h-3.5 w-3.5 shrink-0" />
+                <span>Android XML</span>
+              </a>
+            </div>
+          </div>
+        )}
 
         {/* Subtle security footer */}
         <div className="flex items-center justify-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">

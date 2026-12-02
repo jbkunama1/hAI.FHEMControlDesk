@@ -6,6 +6,7 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  Download,
   ExternalLink,
   Eye,
   EyeOff,
@@ -13,6 +14,7 @@ import {
   Image as ImageIcon,
   ImagePlus,
   KeyRound,
+  LayoutDashboard,
   Lock,
   Monitor,
   Pause,
@@ -40,6 +42,7 @@ import type {
   AuthStatus,
   ConnectionStatus,
   CustomMediaStore,
+  DashboardWidgetVisibility,
   FhemApiInterface,
   FhemAuthType,
   FhemConnectionConfig,
@@ -53,12 +56,15 @@ import type {
 } from '../types/fhem';
 import {buildFhemEndpointUrl} from '../lib/fhemClient';
 import {resolveRoomImage} from '../lib/roomVisuals';
+import {DEFAULT_DASHBOARD_WIDGETS} from '../lib/secureStorage';
+import {AppDatabaseBackupSection} from './AppDatabaseBackupSection';
 import {BackupsSection} from './BackupsSection';
 import {PWAInstallButton} from './PWAInstallButton';
 import {ProfileAdminSection} from './ProfileAdminSection';
 import {SmartVisualImage} from './SmartVisualImage';
 import {TelegramAdminSection} from './TelegramAdminSection';
 import {ThemeGallery} from './ThemePicker';
+import {TlsCertificateSection} from './TlsCertificateSection';
 
 export interface ConnectionTestOutcome {
   ok: boolean;
@@ -108,7 +114,15 @@ interface SettingsViewProps {
   onRefreshAuthStatus: () => Promise<void>;
 }
 
-export type SettingsSection = 'connection' | 'profile' | 'admin' | 'backups' | 'telegram' | 'logs' | 'app';
+export type SettingsSection =
+  | 'connection'
+  | 'tls'
+  | 'profile'
+  | 'admin'
+  | 'backups'
+  | 'telegram'
+  | 'logs'
+  | 'app';
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   config,
@@ -347,16 +361,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       </div>
 
       {/* Section Tabs */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-1.5 rounded-2xl border theme-surface p-1.5">
+      <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-8 gap-1.5 rounded-2xl border theme-surface p-1.5">
         {(
           [
             {id: 'connection', label: 'Server & Tresor', icon: Server},
+            {id: 'tls', label: 'HTTPS & Zertifikat', icon: Lock},
             {id: 'profile', label: 'Profil & Benutzer', icon: Users},
             {id: 'admin', label: 'Server-Admin', icon: Terminal},
             {id: 'backups', label: 'Backups', icon: Archive},
             {id: 'telegram', label: 'Telegram-Bot', icon: Bot},
             {id: 'logs', label: 'Events & Logfile', icon: FileText},
-            {id: 'app', label: 'Design & Bilder', icon: Sun},
+            {id: 'app', label: 'Design & Dashboard', icon: Sun},
           ] as const
         ).map((tab) => {
           const Icon = tab.icon;
@@ -378,6 +393,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           );
         })}
       </div>
+
+      {/* SECTION: HTTPS & CERTIFICATE MANAGEMENT */}
+      {section === 'tls' && (
+        <TlsCertificateSection
+          currentUser={currentUser}
+          requireLogin={authStatus.requireLogin}
+          defaultFhemHost={
+            config.mode === 'remote_server' && config.host
+              ? config.host
+              : authStatus.managedFhem?.host
+          }
+        />
+      )}
 
       {/* SECTION: PROFILE & USER MANAGEMENT */}
       {section === 'profile' && (
@@ -1414,13 +1442,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       {/* SECTION 2b: BACKUPS */}
       {section === 'backups' && (
-        <BackupsSection
-          config={config}
-          unsavedChanges={status.unsavedChanges}
-          isLocalMode={config.mode === 'local_instance'}
-          onExecuteCommand={onExecuteConsoleCommand}
-          onAfterSaveConfig={() => void onReloadLogs()}
-        />
+        <div className="space-y-5">
+          <AppDatabaseBackupSection
+            authStatus={authStatus}
+            currentUser={currentUser}
+            onOpenAccountModal={onOpenAccountModal}
+          />
+          <BackupsSection
+            config={config}
+            unsavedChanges={status.unsavedChanges}
+            isLocalMode={config.mode === 'local_instance'}
+            onExecuteCommand={onExecuteConsoleCommand}
+            onAfterSaveConfig={() => void onReloadLogs()}
+          />
+        </div>
       )}
 
       {/* SECTION 2c: TELEGRAM BOT (ADMIN) */}
@@ -1582,9 +1617,125 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       )}
 
-      {/* SECTION 4: DESIGN, THEMES, PWA & LOCAL DATA */}
-      {section === 'app' && (
+      {/* SECTION 4: DASHBOARD VISIBILITY, DESIGN, THEMES, PWA & LOCAL DATA */}
+      {section === 'app' && (() => {
+        const currentDashboardWidgets: DashboardWidgetVisibility = {
+          ...DEFAULT_DASHBOARD_WIDGETS,
+          ...(preferences.dashboardWidgets || {}),
+        };
+
+        const toggleDashboardWidget = (key: keyof DashboardWidgetVisibility, value: boolean) => {
+          onUpdatePreferences({
+            dashboardWidgets: {
+              ...currentDashboardWidgets,
+              [key]: value,
+            },
+          });
+        };
+
+        const dashboardWidgetItems: Array<{
+          key: keyof DashboardWidgetVisibility;
+          title: string;
+          desc: string;
+        }> = [
+          {
+            key: 'showSystemOverview',
+            title: 'Systemübersicht (KPI-Karten)',
+            desc: 'Aktive Lichter, ZigBee-Mesh, laufende Automationen und Störungsstatus.',
+          },
+          {
+            key: 'showServerHealth',
+            title: 'Systemstatus (FHEM-Server)',
+            desc: 'CPU-Auslastung, Arbeitsspeicher und Uptime deines FHEM-Hosts.',
+          },
+          {
+            key: 'showFavorites',
+            title: 'Schnellzugriff (Favoriten-Kacheln)',
+            desc: 'Angeheftete Geräte für direkten Zugriff und Steuerung auf dem Dashboard.',
+          },
+          {
+            key: 'showRoomsOverview',
+            title: 'Hauptraum-Übersicht',
+            desc: 'Raumkarten mit Durchschnittstemperatur, aktiven Lichtern und offenen Kontakten.',
+          },
+          {
+            key: 'showFloorplan',
+            title: 'Haus-Grundriss',
+            desc: 'Zeigt das hinterlegte Grundriss-Banner auf dem Dashboard an (falls Bild hochgeladen).',
+          },
+          {
+            key: 'showScenes',
+            title: 'Szenen',
+            desc: 'Schnellszenen-Leiste (z. B. Guten Morgen, Kinoabend, Nachtmodus) — standardmäßig deaktiviert.',
+          },
+        ];
+
+        return (
         <div className="space-y-4">
+          {/* Dashboard Visibility Settings (Admin/User Configuration) */}
+          <div className="rounded-2xl border theme-surface p-5 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl theme-tonal">
+                  <LayoutDashboard className="h-4.5 w-4.5" />
+                </span>
+                <div>
+                  <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+                    Dashboard-Anzeige festlegen
+                  </h2>
+                  <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                    Wähle genau aus, welche Bereiche auf dem Dashboard angezeigt oder ausgeblendet werden sollen.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => onUpdatePreferences({dashboardWidgets: {...DEFAULT_DASHBOARD_WIDGETS}})}
+                className="min-h-[36px] rounded-xl theme-surface-alt px-3 text-xs font-semibold text-slate-700 hover:opacity-85 dark:text-slate-200 whitespace-nowrap"
+              >
+                Standard wiederherstellen
+              </button>
+            </div>
+
+            <div className="divide-y theme-border rounded-2xl border theme-border bg-[var(--m3-canvas)]/50">
+              {dashboardWidgetItems.map((item) => {
+                const enabled = currentDashboardWidgets[item.key];
+                return (
+                  <label
+                    key={item.key}
+                    className="flex min-h-[56px] cursor-pointer items-center justify-between gap-4 px-4 py-3"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                          {item.title}
+                        </span>
+                        <span
+                          className={`rounded-lg px-2 py-0.5 text-[10px] font-semibold ${
+                            enabled
+                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
+                              : 'bg-slate-200/80 text-slate-600 dark:bg-white/10 dark:text-slate-400'
+                          }`}
+                        >
+                          {enabled ? 'Ja' : 'Nein'}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                        {item.desc}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={enabled}
+                      onChange={(e) => toggleDashboardWidget(item.key, e.target.checked)}
+                      className="h-5 w-5 shrink-0 rounded accent-[var(--accent-primary)]"
+                    />
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+
           {/* Device-Dependent View Mode (Auto / Mobile / Desktop) */}
           <div className="rounded-2xl border theme-surface p-5 space-y-3.5">
             <div>
@@ -1831,6 +1982,52 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </button>
           </div>
 
+          {/* App Logo, Telegram Avatar & Favicon (.ico) Downloads */}
+          <div className="rounded-2xl border theme-surface p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-center gap-3.5 min-w-0">
+              <div className="flex items-center gap-2 shrink-0">
+                <img
+                  src="/logo.png"
+                  alt="App-Logo"
+                  className="h-12 w-12 rounded-2xl object-cover border theme-border shadow-xs"
+                  referrerPolicy="no-referrer"
+                />
+                <img
+                  src="/telegram-logo.png"
+                  alt="Telegram-Logo Vorschau"
+                  className="h-12 w-12 rounded-full object-cover border theme-border shadow-xs"
+                  referrerPolicy="no-referrer"
+                />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  App-Logo, Telegram-Bild & Favicon (.ico)
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                  Wird automatisch als App-Icon, PWA-Logo und Browser-Favicon genutzt und steht als PNG für Telegram (<code className="font-mono">/setuserpic</code>) bereit.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <a
+                href="/telegram-logo.png"
+                download="fhem-control-desk-logo.png"
+                className="flex min-h-[40px] items-center gap-1.5 rounded-xl theme-btn-primary px-3.5 text-xs font-semibold whitespace-nowrap"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Logo / Telegram (.png)</span>
+              </a>
+              <a
+                href="/favicon.ico"
+                download="favicon.ico"
+                className="flex min-h-[40px] items-center gap-1.5 rounded-xl theme-surface-alt px-3.5 text-xs font-semibold text-slate-700 hover:opacity-85 dark:text-slate-200 whitespace-nowrap"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Favicon (.ico)</span>
+              </a>
+            </div>
+          </div>
+
           {/* Android / PWA Installability */}
           <div className="rounded-2xl border theme-surface p-5 space-y-3">
             <div className="flex items-start gap-3">
@@ -1868,7 +2065,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </button>
           </div>
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 };

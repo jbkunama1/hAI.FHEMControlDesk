@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import type {AppDatabase} from './database.ts';
 import type {
   TelegramCommandPermissionRule,
   TelegramCommandPermissions,
@@ -215,6 +216,7 @@ export interface ServerAiChatResult {
 
 export interface TelegramBotDependencies {
   dataDir: string;
+  db: AppDatabase;
   hasFhemUpstream: () => boolean;
   getFhemDisplayTarget: () => string | null;
   executeFhem: (cmd: string, timeoutMs?: number) => Promise<ServerFhemExecutionResult>;
@@ -420,7 +422,6 @@ function stripFhemCodeBlocks(reply: string): string {
 
 export class TelegramBotService {
   private readonly deps: TelegramBotDependencies;
-  private readonly configPath: string;
   private readonly keyPath: string;
 
   private masterKey: Buffer | null = null;
@@ -447,7 +448,6 @@ export class TelegramBotService {
 
   constructor(deps: TelegramBotDependencies) {
     this.deps = deps;
-    this.configPath = path.join(deps.dataDir, 'telegram.json');
     this.keyPath = path.join(deps.dataDir, '.telegram.key');
   }
 
@@ -455,14 +455,26 @@ export class TelegramBotService {
     if (this.loaded) return;
     await fs.mkdir(this.deps.dataDir, {recursive: true, mode: 0o700});
     this.masterKey = await this.loadOrCreateMasterKey();
+    const saved = this.deps.db.getKv<StoredTelegramConfigFile>('telegram_config');
+    if (saved && saved.version === 1) {
+      this.storedConfig = saved;
+    } else {
+      this.storedConfig = null;
+    }
     try {
-      const raw = await fs.readFile(this.configPath, 'utf8');
-      const parsed = JSON.parse(raw) as StoredTelegramConfigFile;
-      if (parsed && parsed.version === 1) {
-        this.storedConfig = parsed;
+      const persistedActivity = this.deps.db.listTelegramActivity(MAX_ACTIVITY_ENTRIES);
+      this.activity.length = 0;
+      for (const item of persistedActivity) {
+        this.activity.push({
+          id: item.id,
+          timestamp: item.timestamp,
+          kind: item.kind,
+          chatId: item.chatId ?? undefined,
+          summary: item.summary,
+        });
       }
     } catch {
-      this.storedConfig = null;
+      // non-fatal
     }
     this.loaded = true;
   }
@@ -522,14 +534,7 @@ export class TelegramBotService {
   }
 
   private async persistStoredConfig(next: StoredTelegramConfigFile): Promise<void> {
-    const tmp = `${this.configPath}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-    await fs.writeFile(tmp, JSON.stringify(next, null, 2), {mode: 0o600});
-    await fs.rename(tmp, this.configPath);
-    try {
-      await fs.chmod(this.configPath, 0o600);
-    } catch {
-      // ignore
-    }
+    this.deps.db.setKv('telegram_config', next);
     this.storedConfig = next;
   }
 
@@ -620,15 +625,30 @@ export class TelegramBotService {
 
   private pushActivity(kind: TelegramActivityKind, summary: string, chatId?: string): void {
     const clean = summary.replace(/[\r\n]+/g, ' ').slice(0, 220);
-    this.activity.unshift({
+    const entry: TelegramActivityItem = {
       id: crypto.randomBytes(6).toString('hex'),
       timestamp: new Date().toISOString(),
       kind,
       chatId,
       summary: clean,
-    });
+    };
+    this.activity.unshift(entry);
     if (this.activity.length > MAX_ACTIVITY_ENTRIES) {
       this.activity.length = MAX_ACTIVITY_ENTRIES;
+    }
+    try {
+      this.deps.db.insertTelegramActivity(
+        {
+          id: entry.id,
+          timestamp: entry.timestamp,
+          kind: entry.kind,
+          chatId: entry.chatId ?? null,
+          summary: entry.summary,
+        },
+        50
+      );
+    } catch {
+      // non-fatal
     }
   }
 

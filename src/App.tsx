@@ -28,6 +28,7 @@ import {
   loadEncryptedAiConfig,
   loadEncryptedConnectionConfig,
   loadPreferences,
+  mergePreferencesWithDefaults,
   saveCustomMedia,
   saveEncryptedAiConfig,
   saveEncryptedConnectionConfig,
@@ -48,6 +49,7 @@ import {
   startFhemLongpoll,
 } from './lib/fhemClient';
 import {resolveDeviceImage, resolveRoomImage} from './lib/roomVisuals';
+import {buildSidebarGroups} from './lib/deviceGroups';
 import {isDeviceChartable} from './lib/sensorHistory';
 import {useDeviceViewport} from './hooks/useDeviceViewport';
 import {AppHeader} from './components/AppHeader';
@@ -56,7 +58,8 @@ import {MobileHeader} from './components/MobileHeader';
 import {MobileBottomNav} from './components/MobileBottomNav';
 import {DashboardView} from './components/DashboardView';
 import {RoomsView} from './components/RoomsView';
-import {DevicesView} from './components/DevicesView';
+import {DevicesView, type DevicesGroupBy} from './components/DevicesView';
+import {DiagnosticsView} from './components/DiagnosticsView';
 import {CalendarView} from './components/CalendarView';
 import {AiAssistantView} from './components/AiAssistantView';
 import {SettingsView, type SettingsSection} from './components/SettingsView';
@@ -71,7 +74,6 @@ import {GlobalSearchModal} from './components/GlobalSearchModal';
 import {ConfirmDialog, type ConfirmDialogRequest} from './components/ConfirmDialog';
 import {DefineDeviceModal} from './components/DefineDeviceModal';
 import {MediaPickerModal} from './components/MediaPickerModal';
-import {ThemeQuickModal} from './components/ThemePicker';
 import {getThemeDefinition} from './lib/themes';
 
 interface ToastMessage {
@@ -162,7 +164,6 @@ export default function App() {
   // Modals & navigation helpers
   const [selectedDeviceName, setSelectedDeviceName] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
-  const [themeModalOpen, setThemeModalOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [defineModalOpen, setDefineModalOpen] = useState(false);
   const [defineDefaultType, setDefineDefaultType] = useState<string | undefined>(undefined);
@@ -174,7 +175,10 @@ export default function App() {
   const {isMobileView} = useDeviceViewport(viewMode);
 
   const [selectedRoom, setSelectedRoom] = useState<string | null>(null);
+  const [selectedSidebarGroup, setSelectedSidebarGroup] = useState<string | null>(null);
   const [initialRoomFilter, setInitialRoomFilter] = useState<string | null>(null);
+  const [initialGroupFilter, setInitialGroupFilter] = useState<string | null>(null);
+  const [initialGroupBy, setInitialGroupBy] = useState<DevicesGroupBy | undefined>(undefined);
   const [initialDeviceFilter, setInitialDeviceFilter] = useState<'all' | 'active' | 'zigbee' | 'error' | 'favorites' | undefined>(undefined);
   const [chartTarget, setChartTarget] = useState<ChartTarget | null>(null);
   const [toast, setToast] = useState<ToastMessage | null>(null);
@@ -215,7 +219,6 @@ export default function App() {
         setSearchOpen(true);
       } else if (e.key === 'Escape') {
         setSearchOpen(false);
-        setThemeModalOpen(false);
         setMobileMenuOpen(false);
         setAccountModalOpen(false);
         setSelectedDeviceName(null);
@@ -316,7 +319,7 @@ export default function App() {
               serverAuth.managedFhem
             );
             const mergedAi: AiAssistantConfig = {...DEFAULT_AI_CONFIG, ...synced.aiConfig};
-            const mergedPrefs: AppPreferences = {...DEFAULT_PREFERENCES, ...synced.preferences};
+            const mergedPrefs: AppPreferences = mergePreferencesWithDefaults(synced.preferences);
             const mergedMedia: CustomMediaStore = {
               rooms: synced.customMedia?.rooms || {},
               devices: synced.customMedia?.devices || {},
@@ -418,7 +421,7 @@ export default function App() {
         managedOverride ?? authStatus.managedFhem
       );
       const mergedAi: AiAssistantConfig = {...DEFAULT_AI_CONFIG, ...synced.aiConfig};
-      const mergedPrefs: AppPreferences = {...DEFAULT_PREFERENCES, ...synced.preferences};
+      const mergedPrefs: AppPreferences = mergePreferencesWithDefaults(synced.preferences);
       const mergedMedia: CustomMediaStore = {
         rooms: synced.customMedia?.rooms || {},
         devices: synced.customMedia?.devices || {},
@@ -700,23 +703,38 @@ export default function App() {
           ]);
         }
         // Track unsaved config changes for remote mode too
-        if (cmd.startsWith('attr ') || cmd.startsWith('deleteattr ') || cmd.startsWith('define ') || cmd.startsWith('delete ')) {
+        const trimmedCmd = cmd.trim();
+        if (
+          /^(attr|deleteattr|define|defmod|modify|delete|rename|copy)\s+/i.test(trimmedCmd)
+        ) {
           setStatus((prev) => ({...prev, unsavedChanges: true}));
-        } else if (cmd.trim() === 'save') {
+        } else if (trimmedCmd === 'save') {
           setStatus((prev) => ({...prev, unsavedChanges: false}));
         }
 
         await refreshDevices(config, true);
 
-        if (cmd === 'save') {
+        if (trimmedCmd === 'save') {
           showToast('FHEM-Konfiguration (fhem.cfg) erfolgreich gespeichert.');
-        } else if (cmd.startsWith('attr ')) {
+        } else if (/^attr\s+/i.test(trimmedCmd)) {
           showToast('Attribut erfolgreich aktualisiert.');
-        } else if (cmd.startsWith('deleteattr ')) {
+        } else if (/^deleteattr\s+/i.test(trimmedCmd)) {
           showToast('Attribut entfernt.');
-        } else if (cmd.startsWith('define ')) {
+        } else if (/^modify\s+/i.test(trimmedCmd)) {
+          showToast('Definition (DEF) erfolgreich geändert.');
+        } else if (/^defmod\s+/i.test(trimmedCmd)) {
+          showToast('Device-Definition (defmod) aktualisiert.');
+        } else if (/^rename\s+/i.test(trimmedCmd)) {
+          showToast('Gerät erfolgreich umbenannt.');
+        } else if (/^copy\s+/i.test(trimmedCmd)) {
+          showToast('Gerät erfolgreich kopiert.');
+        } else if (/^setreading\s+/i.test(trimmedCmd)) {
+          showToast('Reading erfolgreich gesetzt.');
+        } else if (/^deletereading\s+/i.test(trimmedCmd)) {
+          showToast('Reading entfernt.');
+        } else if (/^define\s+/i.test(trimmedCmd)) {
           showToast('Neues Device erfolgreich definiert.');
-        } else if (cmd.startsWith('delete ')) {
+        } else if (/^delete\s+/i.test(trimmedCmd)) {
           showToast('Device erfolgreich gelöscht.');
         }
       } else {
@@ -987,9 +1005,43 @@ export default function App() {
     return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name, 'de'));
   }, [devices]);
 
+  const sidebarGroups = useMemo(() => buildSidebarGroups(devices), [devices]);
+
+  const handleSelectTab = useCallback(
+    (tab: ActiveTab) => {
+      if (tab === 'rooms' && !selectedRoom && sidebarRooms.length > 0) {
+        setSelectedRoom(sidebarRooms[0].name);
+      }
+      if (tab !== 'devices') {
+        setSelectedSidebarGroup(null);
+      } else {
+        setSelectedSidebarGroup(null);
+        setInitialGroupFilter(null);
+        setInitialGroupBy('group');
+      }
+      setActiveTab(tab);
+    },
+    [selectedRoom, sidebarRooms]
+  );
+
   const handleOpenRoom = useCallback((room: string) => {
     setSelectedRoom(room);
+    setSelectedSidebarGroup(null);
     setActiveTab('rooms');
+  }, []);
+
+  const handleOpenGroup = useCallback((group: string) => {
+    setSelectedSidebarGroup(group);
+    setInitialGroupFilter(group);
+    setInitialGroupBy('group');
+    setActiveTab('devices');
+  }, []);
+
+  const handleOpenAllGroups = useCallback(() => {
+    setSelectedSidebarGroup('ALL');
+    setInitialGroupFilter(null);
+    setInitialGroupBy('group');
+    setActiveTab('devices');
   }, []);
 
   const handleOpenChart = useCallback((deviceName: string, readingKey?: string) => {
@@ -1003,9 +1055,9 @@ export default function App() {
       <div className="min-h-screen theme-canvas text-slate-900 dark:text-[#E6EDF3] flex items-center justify-center px-4">
         <div className="flex flex-col items-center gap-3">
           <img
-            src="/icon.svg"
+            src="/logo.png"
             alt="FHEM Control Desk"
-            className="h-12 w-12 rounded-2xl animate-pulse"
+            className="h-14 w-14 rounded-2xl object-cover animate-pulse shadow-md"
             referrerPolicy="no-referrer"
           />
           <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
@@ -1032,21 +1084,17 @@ export default function App() {
         <BottomNav
           activeTab={activeTab}
           selectedRoom={selectedRoom}
+          selectedGroup={selectedSidebarGroup}
           rooms={sidebarRooms}
-          onSelectTab={setActiveTab}
+          groups={sidebarGroups}
+          onSelectTab={handleSelectTab}
           onSelectRoom={handleOpenRoom}
+          onSelectGroup={handleOpenGroup}
+          onOpenAllGroups={handleOpenAllGroups}
           deviceCount={devices.length}
           errorCount={errorCount}
           scheduleCount={scheduleCount}
           chartableCount={chartableCount}
-          theme={preferences.theme}
-          colorTheme={preferences.colorTheme}
-          viewMode={viewMode}
-          onToggleTheme={() =>
-            updatePreferences({theme: preferences.theme === 'dark' ? 'light' : 'dark'})
-          }
-          onSelectColorTheme={(id) => updatePreferences({colorTheme: id})}
-          onChangeViewMode={(mode) => updatePreferences({viewMode: mode})}
         />
       )}
 
@@ -1072,8 +1120,7 @@ export default function App() {
             onRefresh={() => void refreshDevices()}
             onOpenSearch={() => setSearchOpen(true)}
             onOpenSaveConfig={requestSaveConfig}
-            onOpenThemePicker={() => setThemeModalOpen(true)}
-            onOpenAssistant={() => setActiveTab('assistant')}
+            onOpenAssistant={() => handleSelectTab('assistant')}
             onOpenAccount={() => setAccountModalOpen(true)}
           />
         )}
@@ -1114,6 +1161,7 @@ export default function App() {
               compactCards={preferences.compactCards}
               tileSizes={preferences.tileSizes || {}}
               dashboardGrouping={preferences.dashboardGrouping || 'grid'}
+              dashboardWidgets={preferences.dashboardWidgets}
               showZigbeeMetrics={preferences.showZigbeeMetrics}
               showVisuals={preferences.showVisuals}
               customMedia={customMedia}
@@ -1133,10 +1181,11 @@ export default function App() {
               onChangeGrouping={(dashboardGrouping) => updatePreferences({dashboardGrouping})}
               onSyncFromAppOptions={handleSyncFromAppOptions}
               onJumpToRoom={handleOpenRoom}
-              onJumpToCalendar={() => setActiveTab('calendar')}
-              onJumpToErrors={() => {
-                setInitialDeviceFilter('error');
-                setActiveTab('devices');
+              onJumpToCalendar={() => handleSelectTab('calendar')}
+              onJumpToErrors={() => handleSelectTab('diagnostics')}
+              onOpenDashboardSettings={() => {
+                setSettingsInitialSection('app');
+                handleSelectTab('settings');
               }}
             />
           )}
@@ -1148,6 +1197,7 @@ export default function App() {
               selectedRoom={selectedRoom}
               showZigbeeMetrics={preferences.showZigbeeMetrics}
               showVisuals={preferences.showVisuals}
+              isMobileView={isMobileView}
               customMedia={customMedia}
               onSelectRoom={setSelectedRoom}
               onOpenDetail={(dev) => setSelectedDeviceName(dev.name)}
@@ -1165,11 +1215,16 @@ export default function App() {
               showVisuals={preferences.showVisuals}
               customMedia={customMedia}
               initialRoomFilter={initialRoomFilter}
+              initialGroupFilter={initialGroupFilter}
+              initialGroupBy={initialGroupBy}
               initialFilterMode={initialDeviceFilter}
               onClearInitialFilters={() => {
                 setInitialRoomFilter(null);
+                setInitialGroupFilter(null);
+                setInitialGroupBy(undefined);
                 setInitialDeviceFilter(undefined);
               }}
+              onActiveGroupChange={setSelectedSidebarGroup}
               onOpenDetail={(dev) => setSelectedDeviceName(dev.name)}
               onCommand={(cmd) => void handleExecuteCommand(cmd)}
               onToggleFavorite={handleToggleFavorite}
@@ -1177,6 +1232,22 @@ export default function App() {
                 setDefineDefaultType(undefined);
                 setDefineModalOpen(true);
               }}
+            />
+          )}
+
+          {activeTab === 'diagnostics' && (
+            <DiagnosticsView
+              devices={devices}
+              status={status}
+              events={events}
+              logs={logs}
+              aiConfig={aiConfig}
+              refreshing={refreshing}
+              onRefresh={() => refreshDevices()}
+              onReloadLogs={handleReloadLogs}
+              onOpenDetail={(dev) => setSelectedDeviceName(dev.name)}
+              onExecuteAiCommand={handleExecuteAiCommand}
+              onOpenFullAssistant={() => handleSelectTab('assistant')}
             />
           )}
 
@@ -1282,19 +1353,11 @@ export default function App() {
           currentUser={currentUser}
           errorCount={errorCount}
           scheduleCount={scheduleCount}
-          theme={preferences.theme}
-          colorTheme={preferences.colorTheme}
-          viewMode={viewMode}
           menuOpen={mobileMenuOpen}
           onSetMenuOpen={setMobileMenuOpen}
-          onSelectTab={setActiveTab}
-          onToggleTheme={() =>
-            updatePreferences({theme: preferences.theme === 'dark' ? 'light' : 'dark'})
-          }
-          onOpenThemePicker={() => setThemeModalOpen(true)}
+          onSelectTab={handleSelectTab}
           onOpenSaveConfig={requestSaveConfig}
           onOpenAccount={() => setAccountModalOpen(true)}
-          onChangeViewMode={(mode) => updatePreferences({viewMode: mode})}
         />
       )}
 
@@ -1303,7 +1366,10 @@ export default function App() {
         device={selectedDevice}
         isFavorite={selectedDevice ? preferences.favorites.includes(selectedDevice.name) : false}
         deviceImage={selectedDevice ? resolveDeviceImage(selectedDevice, customMedia).src : null}
+        unsavedChanges={status.unsavedChanges}
         onClose={() => setSelectedDeviceName(null)}
+        onSelectDeviceName={(nextName) => setSelectedDeviceName(nextName)}
+        onSaveConfig={requestSaveConfig}
         onToggleFavorite={handleToggleFavorite}
         onEditDeviceImage={(dev) =>
           setMediaPickerTarget({kind: 'device', key: dev.name, label: dev.alias})
@@ -1377,15 +1443,6 @@ export default function App() {
             }
           }
         }}
-      />
-
-      <ThemeQuickModal
-        open={themeModalOpen}
-        mode={preferences.theme}
-        colorTheme={preferences.colorTheme}
-        onClose={() => setThemeModalOpen(false)}
-        onSelectMode={(mode) => updatePreferences({theme: mode})}
-        onSelectColorTheme={(id) => updatePreferences({colorTheme: id})}
       />
 
       <AccountModal

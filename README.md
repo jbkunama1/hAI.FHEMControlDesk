@@ -26,8 +26,8 @@ Moderne, deutschsprachige **Smart-Home-Weboberfläche & PWA** für [FHEM](https:
 - **Echtzeit-Status via Longpoll (SSE):** FHEMWEB-Longpoll wird serverseitig als Server-Sent Events an den Browser gestreamt (kein Mixed-Content, kein CORS-Problem).
 - **Dashboard & Server-Zustandskarte:** Favoriten mit Drag & Drop, Raum-Galerie, KPI-Übersicht sowie Live-Anzeige von **CPU-Last, RAM-Verbrauch und Uptime** direkt über FHEM `readingsVal` (kompatibel mit `SYSMON`).
 - **Echte Verlaufsdiagramme (`DbLog` & `FileLog`):** Automatische Log-Erkennung, Dual-Achsen- und Raum-Vergleiche, Downsampling und CSV-Export.
-- **Benutzerkonten, Rollen & Profil-Sync:** Integriertes Login-Gate (`REQUIRE_LOGIN=true`), Admin-/Benutzer-Rollen, 30-Tage-`HttpOnly`-Sitzungen („Angemeldet bleiben“) und geräteübergreifende Synchronisation von Favoriten, Themes, Ansichten und Raumfotos (verschlüsselter Tresor mit `scrypt` + `AES-256-GCM`).
-- **FHEM-Administration, Backups & KI-Assistent:** Live-Konsole, `save`/Restart-Steuerung, Backups inkl. `.tar.gz`-Direktdownload, Event-Monitor, `define`-Assistent, Zeitpläne (`at`/`WeekdayTimer`/`DOIF`) und OpenAI-/Ollama-kompatibler KI-Assistent mit Bestätigungsdialog für schreibende Befehle.
+- **Benutzerkonten, Rollen, SQLite-Datenbank & Profil-Sync:** Integriertes Login-Gate (`REQUIRE_LOGIN=true`), Admin-/Benutzer-Rollen, 30-Tage-`HttpOnly`-Sitzungen („Angemeldet bleiben“) und geräteübergreifende Synchronisation von Favoriten, Themes, Ansichten und Raumfotos – zentral gespeichert in einer eingebetteten **SQLite-Datenbank** (`DATA_DIR/fhem-desk.sqlite`, WAL-Modus, `scrypt` + `AES-256-GCM`) inkl. Hot-Backup (`VACUUM INTO`) sowie `.sqlite`- und `.json`-Export im Admin-Bereich.
+- **FHEM-Administration, Backups & KI-Assistent:** Live-Konsole, `save`/Restart-Steuerung, FHEM- und SQLite-App-Backups inkl. Direktdownload, Event-Monitor, `define`-Assistent, Zeitpläne (`at`/`WeekdayTimer`/`DOIF`) und OpenAI-/Ollama-kompatibler KI-Assistent mit Bestätigungsdialog für schreibende Befehle.
 - **Telegram-Bot (KI & Admin-Steuerung):** Integrierter Long-Polling-Bot ohne offene Ports – Freitext direkt an die KI mit Live-FHEM-Kontext, Admin-Slash-Befehle (`/status`, `/fhem`, `/devices`, `/save`, `/backup`, `/backups`, `/restart`, `/shutdown`, `/users`, `/clear`), Inline-Bestätigungsbuttons für kritische Befehle sowie proaktive Push-Alerts (Backups, Server-Events, Verbindungsabbruch), konfigurierbar per `.env` und im Admin-Tab.
 - **Eingebaute Test-Instanz:** 201 simulierte Smart-Home-Geräte (inkl. 108 ZigBee-Geräte) zum sofortigen Ausprobieren ohne echten FHEM-Server.
 
@@ -38,9 +38,10 @@ Moderne, deutschsprachige **Smart-Home-Weboberfläche & PWA** für [FHEM](https:
 | Pfad | Beschreibung |
 | :--- | :--- |
 | `src/` | React-19-Frontend (PWA, dedizierte Mobil-/Desktop-Views, Recharts-Historie, Material-3-Themes) |
-| `server.ts` | Express-Backend: Auth/Profil/Admin-API, FHEM-Befehls-, Backup-Download- & Longpoll-SSE-Proxy, AI-Proxy, Telegram-Admin-API, `/api/health` |
-| `server/userStore.ts` | Dateibasierte Benutzer-, Session- & `AES-256-GCM`-Tresor-Persistenz in `DATA_DIR` (`/app/data`) |
-| `server/telegramBot.ts` | Serverseitiger Telegram-Long-Polling-Bot (Chat-Allowlist, KI-Orchestrierung, Admin-Slash-Befehle, Inline-Bestätigungen, Push-Alerts) |
+| `server.ts` | Express-Backend: Auth/Profil/Admin-API, FHEM-Befehls-, Backup-Download- & Longpoll-SSE-Proxy, AI-Proxy, Telegram- & SQLite-Backup-Admin-API, `/api/health` |
+| `server/database.ts` | Eingebettete SQLite-Datenbank (`node:sqlite`, WAL-Modus, automatische Legacy-JSON-Migration, `VACUUM INTO`-Backups & `.sqlite`/`.json`-Export) in `DATA_DIR` (`/app/data`) |
+| `server/userStore.ts` | Benutzer-, Session- & `AES-256-GCM`-Tresor-Logik auf Basis von `server/database.ts` |
+| `server/telegramBot.ts` | Serverseitiger Telegram-Long-Polling-Bot (Chat-Allowlist, Befehls-Rechtematrix, KI-Orchestrierung, Inline-Bestätigungen, Push-Alerts; gespeichert in SQLite) |
 | `Dockerfile` | Multi-Stage-Build (`linux/amd64` + `linux/arm64`), Non-Root-User `node`, Healthcheck auf `/api/health` |
 | `docker-compose.stack.yml` | **All-in-One-Stack:** FHEM (`fhem/fhem:latest`) + FHEM Control Desk im isolierten internen Netz (Port `8083` nicht exponiert) |
 | `docker-compose.yml` | **Sidecar-Integration** für bestehende FHEM-Server (Docker-Netzwerk, `host.docker.internal` oder LAN-IP) |
@@ -109,7 +110,7 @@ Vollständige Vorlage mit Kommentaren: [`.env.example`](./.env.example).
 | `ADMIN_BOOTSTRAP_TOKEN` | *(leer)* | Optionaler einmaliger Einrichtungs-Code für das allererste Admin-Konto (verhindert fremde Übernahme beim Internet-Erststart). |
 | `APP_AUTH_USER` / `APP_AUTH_PASS` | *(leer)* | Optionaler zusätzlicher HTTP-Basic-Auth-Schutz vor der gesamten App im Produktionsbetrieb (beide erforderlich). |
 | `FHEM_ALLOWED_HOSTS` | *(leer)* | Kommagetrennte LAN-Hosts/-IPs, die im manuellen Modus (ohne `FHEM_UPSTREAM_URL`) über den Proxy erlaubt sind. |
-| `DATA_DIR` | `/app/data` *(Docker)* / `./data` | Persistentes Verzeichnis für `users.json`, `sessions.json` und `profiles/<uuid>.json`. |
+| `DATA_DIR` | `/app/data` *(Docker)* / `./data` | Persistentes Verzeichnis für die SQLite-Datenbank (`fhem-desk.sqlite`), SQLite-Backups (`db-backups/`) und Schlüsseldateien. |
 
 ### Server, KI-Assistent & Betrieb
 

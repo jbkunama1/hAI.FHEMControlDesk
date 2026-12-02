@@ -1,4 +1,4 @@
-import React, {useMemo, useState} from 'react';
+import React, {useEffect, useMemo, useState} from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -6,7 +6,6 @@ import {
   BedDouble,
   Blinds,
   Camera,
-  ChevronRight,
   Cpu,
   DoorOpen,
   Droplets,
@@ -39,6 +38,7 @@ interface RoomsViewProps {
   selectedRoom: string | null;
   showZigbeeMetrics: boolean;
   showVisuals: boolean;
+  isMobileView?: boolean;
   customMedia: CustomMediaStore;
   onSelectRoom: (room: string | null) => void;
   onOpenDetail: (device: FhemDevice) => void;
@@ -94,6 +94,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   selectedRoom,
   showZigbeeMetrics,
   showVisuals,
+  isMobileView = false,
   customMedia,
   onSelectRoom,
   onOpenDetail,
@@ -101,24 +102,26 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   onCommand,
   onToggleFavorite,
 }) => {
-  const [includeTagRooms, setIncludeTagRooms] = useState(false);
   const [viewMode, setViewMode] = useState<'list' | 'grid'>('list');
   const [roomSearch, setRoomSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<DeviceCategory | 'all'>('all');
+
+  useEffect(() => {
+    setCategoryFilter('all');
+    setRoomSearch('');
+  }, [selectedRoom]);
 
   const rooms = useMemo<RoomSummary[]>(() => {
     const map = new Map<string, FhemDevice[]>();
 
     for (const dev of devices) {
-      const targetRooms = includeTagRooms ? dev.rooms : [dev.primaryRoom];
-      for (const r of targetRooms) {
-        if (!r) continue;
-        const list = map.get(r) || [];
-        if (!list.some((existing) => existing.name === dev.name)) {
-          list.push(dev);
-        }
-        map.set(r, list);
+      const r = dev.primaryRoom;
+      if (!r) continue;
+      const list = map.get(r) || [];
+      if (!list.some((existing) => existing.name === dev.name)) {
+        list.push(dev);
       }
+      map.set(r, list);
     }
 
     return Array.from(map.entries())
@@ -150,7 +153,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
         if (a.isVirtualTag !== b.isVirtualTag) return a.isVirtualTag ? 1 : -1;
         return a.name.localeCompare(b.name, 'de');
       });
-  }, [devices, includeTagRooms]);
+  }, [devices]);
 
   const activeRoom = useMemo(() => {
     if (!rooms.length) return null;
@@ -232,128 +235,36 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
   };
 
   return (
-    <div className="space-y-5 pb-8">
-      {/* Page Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="font-display text-xl font-bold text-slate-900 dark:text-slate-100">
-            Räume & Geräteübersicht
-          </h1>
-          <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-            {rooms.length} Räume · {devices.length} FHEM-Geräte strukturiert nach Raum
-          </p>
+    <div className="space-y-4 pb-8">
+      {/* Compact room switcher ONLY on mobile (desktop uses the left sidebar menu directly) */}
+      {isMobileView && rooms.length > 1 && (
+        <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+          {rooms.map((room) => {
+            const isSelected = activeRoom?.name === room.name;
+            return (
+              <button
+                key={room.name}
+                type="button"
+                onClick={() => onSelectRoom(room.name)}
+                className={`min-h-[40px] shrink-0 whitespace-nowrap rounded-xl px-3.5 text-xs font-semibold transition-colors ${
+                  isSelected
+                    ? 'theme-btn-primary'
+                    : 'border theme-surface text-slate-700 hover:border-[var(--accent-ring)] dark:text-slate-300'
+                }`}
+              >
+                {room.name} ({room.devices.length})
+              </button>
+            );
+          })}
         </div>
+      )}
 
-        <label className="flex min-h-[40px] cursor-pointer items-center gap-2 rounded-xl border theme-surface px-3 text-xs font-medium text-slate-700 dark:text-slate-300">
-          <input
-            type="checkbox"
-            checked={includeTagRooms}
-            onChange={(e) => setIncludeTagRooms(e.target.checked)}
-            className="h-4 w-4 rounded accent-[var(--accent-primary)]"
-          />
-          <span>Auch Funktionsräume (ZigBee, Klima, Szenen)</span>
-        </label>
-      </div>
-
-      {/* Main Split Layout: Room Directory + Active Room Devices */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        {/* Left Column: All Rooms List */}
-        <section
-          aria-label="Raumliste"
-          className="lg:col-span-4 rounded-3xl border theme-surface overflow-hidden"
-        >
-          <div className="flex items-center justify-between border-b theme-border px-4 py-3">
-            <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Alle Räume ({rooms.length})
-            </h2>
-            <span className="text-[11px] text-slate-500 dark:text-slate-400">Auswählen</span>
-          </div>
-
-          <div className="flex gap-2 overflow-x-auto p-2.5 lg:flex-col lg:overflow-visible lg:max-h-[72vh] lg:overflow-y-auto">
-            {rooms.map((room) => {
-              const Icon = getRoomIcon(room.name);
-              const isSelected = activeRoom?.name === room.name;
-              return (
-                <button
-                  key={room.name}
-                  type="button"
-                  onClick={() => {
-                    onSelectRoom(room.name);
-                    setCategoryFilter('all');
-                    setRoomSearch('');
-                  }}
-                  className={`flex min-w-[200px] lg:min-w-0 lg:w-full items-center justify-between gap-3 rounded-2xl border px-3.5 py-3 text-left transition-colors ${
-                    isSelected
-                      ? 'border-[var(--accent-ring)] theme-tonal'
-                      : 'border-transparent hover:bg-slate-100/80 dark:hover:bg-white/[0.05]'
-                  }`}
-                >
-                  <div className="flex min-w-0 items-center gap-3">
-                    {showVisuals ? (
-                      <div
-                        className={`relative h-10 w-10 shrink-0 overflow-hidden rounded-xl border ${
-                          isSelected ? 'border-[var(--accent-ring)]' : 'theme-border'
-                        }`}
-                      >
-                        <SmartVisualImage
-                          src={resolveRoomImage(room.name, customMedia).src}
-                          alt={`Vorschau ${room.name}`}
-                          label={room.name}
-                          className="h-full w-full"
-                        />
-                      </div>
-                    ) : (
-                      <span
-                        className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl ${
-                          isSelected
-                            ? 'bg-[var(--accent-primary)] text-white'
-                            : 'theme-surface-alt text-slate-600 dark:text-slate-300'
-                        }`}
-                      >
-                        <Icon className="h-4.5 w-4.5" />
-                      </span>
-                    )}
-                    <div className="min-w-0">
-                      <div className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
-                        {room.name}
-                      </div>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                        <span>{room.devices.length} Geräte</span>
-                        {room.avgTemp !== null && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span>{room.avgTemp.toFixed(1)} °C</span>
-                          </>
-                        )}
-                        {room.lightsOn > 0 && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-semibold text-emerald-600 dark:text-emerald-400">
-                              {room.lightsOn} an
-                            </span>
-                          </>
-                        )}
-                        {room.errors > 0 && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-semibold text-red-600 dark:text-red-400">
-                              {room.errors} Fehler
-                            </span>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                  <ChevronRight className="hidden lg:block h-4 w-4 shrink-0 opacity-50" />
-                </button>
-              );
-            })}
-          </div>
-        </section>
-
-        {/* Right Column: Selected Room Detail & Device List */}
-        {activeRoom && (
-          <section aria-label={`Geräte in ${activeRoom.name}`} className="lg:col-span-8 space-y-4">
+      {!activeRoom ? (
+        <div className="rounded-3xl border border-dashed theme-surface p-10 text-center text-sm text-slate-500 dark:text-slate-400">
+          Keine Räume mit Geräten gefunden.
+        </div>
+      ) : (
+        <section aria-label={`Geräte in ${activeRoom.name}`} className="space-y-4">
             {/* Room Telemetry & Quick Room Actions */}
             <div className="rounded-3xl border theme-surface overflow-hidden">
               {showVisuals && (
@@ -754,7 +665,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
                 })}
               </div>
             ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-3">
                 {filteredDevices.map((dev) => (
                   <DeviceControlCard
                     key={dev.name}
@@ -770,8 +681,7 @@ export const RoomsView: React.FC<RoomsViewProps> = ({
               </div>
             )}
           </section>
-        )}
-      </div>
+      )}
     </div>
   );
 };

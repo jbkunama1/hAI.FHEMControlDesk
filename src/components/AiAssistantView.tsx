@@ -47,13 +47,6 @@ interface AiAssistantViewProps {
 
 type AssistantSubTab = 'chat' | 'commandref' | 'setup';
 
-const STARTER_PROMPTS = [
-  'Lege mir ein DOIF für Deckenleuchte Wohnzimmer an, das um 20 Uhr angeht und um 22 Uhr wieder aus.',
-  'Welche Fenster sind aktuell offen und welche ZigBee-Batterien sind schwach?',
-  'Erstelle ein at zum Sonnenuntergang, das den Rollladen Terrasse schließt.',
-  'Zeige mir alle aktiven Lichter und den aktuellen Stromverbrauch im Haus.',
-];
-
 // Safe markdown-lite renderer (never uses dangerouslySetInnerHTML)
 function renderFormattedText(content: string): React.ReactNode {
   // Remove fenced fhem blocks from prose since commands are shown as interactive cards below,
@@ -410,25 +403,8 @@ export const AiAssistantView: React.FC<AiAssistantViewProps> = ({
             </div>
           </div>
 
-          {/* Starter Prompts */}
-          {messages.length <= 2 && (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              {STARTER_PROMPTS.map((prompt) => (
-                <button
-                  key={prompt}
-                  type="button"
-                  onClick={() => void handleSend(prompt)}
-                  className="flex min-h-[48px] items-center justify-between gap-3 rounded-2xl border theme-surface px-4 py-2.5 text-left text-xs font-medium text-slate-700 transition-colors hover:border-[var(--accent-ring)] dark:text-slate-200"
-                >
-                  <span className="leading-snug">{prompt}</span>
-                  <Send className="h-3.5 w-3.5 shrink-0 theme-text" />
-                </button>
-              ))}
-            </div>
-          )}
-
           {/* Conversation Stream */}
-          <div className="rounded-3xl border theme-surface p-4 sm:p-5 space-y-4 min-h-[340px] max-h-[58vh] overflow-y-auto">
+          <div className="rounded-3xl border theme-surface p-4 sm:p-5 space-y-4 min-h-[420px] max-h-[66vh] overflow-y-auto">
             {messages.map((msg) => {
               const isUser = msg.role === 'user';
               return (
