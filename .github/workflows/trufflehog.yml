@@ -24,6 +24,4 @@ jobs:
         uses: trufflesecurity/trufflehog@main
         with:
           path: ./
-          base: ""
-          head: ""
-          extra_args: --only-verified --fail --json
+          fail_on_issues: true
